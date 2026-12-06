@@ -1,0 +1,121 @@
+cmake_minimum_required(VERSION 3.21)
+project(numkit_ide_worker VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+include(FetchContent)
+
+if(NOT TARGET numkit)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../numkit/CMakeLists.txt")
+        set(NUMKIT_BUILD_CLI OFF CACHE BOOL "" FORCE)
+        set(NUMKIT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../numkit" _deps/numkit)
+    else()
+        FetchContent_Declare(
+            numkit_core
+            GIT_REPOSITORY https://github.com/numkit/numkit.git
+            GIT_TAG main
+        )
+        FetchContent_MakeAvailable(numkit_core)
+    endif()
+endif()
+
+if(NOT TARGET numkit_graphics)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../graphics/CMakeLists.txt")
+        add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../graphics" _deps/numkit_graphics)
+    else()
+        FetchContent_Declare(
+            numkit_graphics
+            GIT_REPOSITORY https://github.com/numkit/graphics.git
+            GIT_TAG main
+        )
+        FetchContent_MakeAvailable(numkit_graphics)
+    endif()
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../ide/include/numkit/ide/ide_protocol.hpp")
+    set(_NUMKIT_IDE_PROTOCOL_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/../ide/include")
+else()
+    FetchContent_Declare(
+        numkit_ide_headers
+        GIT_REPOSITORY https://github.com/numkit/ide.git
+        GIT_TAG main
+        SOURCE_SUBDIR _header_only_no_subdir_
+    )
+    FetchContent_MakeAvailable(numkit_ide_headers)
+    set(_NUMKIT_IDE_PROTOCOL_INCLUDE "${numkit_ide_headers_SOURCE_DIR}/include")
+endif()
+
+if(NOT TARGET keel::ipc)
+    find_package(keel_ipc QUIET CONFIG)
+    if(TARGET keel::keel_ipc AND NOT TARGET keel::ipc)
+        add_library(keel::ipc ALIAS keel::keel_ipc)
+    endif()
+endif()
+if(NOT TARGET keel::ipc)
+    if(NOT DEFINED FETCHCONTENT_SOURCE_DIR_KEEL_IPC)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../keelcpp/ipc/CMakeLists.txt")
+            set(FETCHCONTENT_SOURCE_DIR_KEEL_IPC "${CMAKE_CURRENT_SOURCE_DIR}/../../../keelcpp/ipc" CACHE PATH "")
+        elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../keelcpp/ipc/CMakeLists.txt")
+            set(FETCHCONTENT_SOURCE_DIR_KEEL_IPC "${CMAKE_CURRENT_SOURCE_DIR}/../../keelcpp/ipc" CACHE PATH "")
+        endif()
+    endif()
+    set(KEEL_IPC_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        keel_ipc
+        GIT_REPOSITORY https://github.com/keelcpp/ipc.git
+        GIT_TAG        5488da3ec130bb8753355dd6e98a0d7bc5fbae7f
+    )
+    FetchContent_MakeAvailable(keel_ipc)
+endif()
+
+if(NOT TARGET keel::imagefile)
+    find_package(keel_imagefile QUIET CONFIG)
+    if(TARGET keel::keel_imagefile AND NOT TARGET keel::imagefile)
+        add_library(keel::imagefile ALIAS keel::keel_imagefile)
+    endif()
+endif()
+if(NOT TARGET keel::imagefile)
+    if(NOT DEFINED FETCHCONTENT_SOURCE_DIR_KEEL_IMAGEFILE)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../keelcpp/imagefile/CMakeLists.txt")
+            set(FETCHCONTENT_SOURCE_DIR_KEEL_IMAGEFILE "${CMAKE_CURRENT_SOURCE_DIR}/../../../keelcpp/imagefile" CACHE PATH "")
+        elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../keelcpp/imagefile/CMakeLists.txt")
+            set(FETCHCONTENT_SOURCE_DIR_KEEL_IMAGEFILE "${CMAKE_CURRENT_SOURCE_DIR}/../../keelcpp/imagefile" CACHE PATH "")
+        endif()
+    endif()
+    set(KEEL_IMAGEFILE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        keel_imagefile
+        GIT_REPOSITORY https://github.com/keelcpp/imagefile.git
+        GIT_TAG        7c9d02c5b098a6e21dc2d05d49abcf243e82fe4c
+    )
+    FetchContent_MakeAvailable(keel_imagefile)
+endif()
+
+add_library(numkit_ide_worker STATIC
+    src/ide_session.cpp
+    src/ide_figure_service.cpp
+)
+add_library(numkit::ide_worker ALIAS numkit_ide_worker)
+
+target_include_directories(numkit_ide_worker
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<BUILD_INTERFACE:${_NUMKIT_IDE_PROTOCOL_INCLUDE}>
+        $<INSTALL_INTERFACE:include>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_link_libraries(numkit_ide_worker
+    PUBLIC numkit numkit_graphics keel::ipc
+    PRIVATE keel::imagefile
+)
+
+if(MSVC)
+    target_compile_options(numkit_ide_worker PRIVATE /W4 /MP /bigobj)
+else()
+    target_compile_options(numkit_ide_worker PRIVATE -Wall -Wextra -fPIC)
+endif()
