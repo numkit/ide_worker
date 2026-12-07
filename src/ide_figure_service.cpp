@@ -1,6 +1,7 @@
 #include "ide_figure_service.hpp"
 
 #include <keel/algo.h>
+#include <keel/arena.h>
 #include <keel/array.h>
 #include <keel/core.h>
 #include <keel/format.h>
@@ -1469,9 +1470,11 @@ void projectStandardAxes(
             ds.raw_point_count = nbx * nby;
             ds.z.resize(nbx * nby);
             keel::f64 vmax = 0.0;
+            auto scratch = keel::get_scratch(mr);
+            const auto vv = vals.viewDouble(scratch);
             for (keel::usize r = 0u; r < nbx; ++r) {
                 for (keel::usize c = 0u; c < nby; ++c) {
-                    const keel::f64 v = vals.elemAsDouble(r + c * nbx);
+                    const keel::f64 v = vv[r + c * nbx];
                     ds.z[r * nby + c] = v;
                     if (keel::is_finite(v)) vmax = keel::max(vmax, v);
                 }
@@ -1539,18 +1542,21 @@ void projectStandardAxes(
                 ds.y.reserve(out_nf * vpf);
                 if (has_z) ds.z.reserve(out_nf * vpf);
 
+                auto scratch = keel::get_scratch(mr);
+                const auto fv = faces.viewDouble(scratch);
+                const auto vtv = verts.viewDouble(scratch);
                 for (keel::usize f = 0u; f < nf; f += face_stride) {
                     for (keel::usize k = 0u; k < vpf; ++k) {
-                        const keel::f64 raw_idx = faces.elemAsDouble(f + k * nf);
+                        const keel::f64 raw_idx = fv[f + k * nf];
                         if (!keel::is_finite(raw_idx) || raw_idx < 1.0) {
                             ds.x.push_back(keel::Limits<keel::f64>::quiet_nan());
                             ds.y.push_back(keel::Limits<keel::f64>::quiet_nan());
                             if (has_z) ds.z.push_back(keel::Limits<keel::f64>::quiet_nan());
                         } else {
                             const keel::usize vi = keel::min(nv - 1u, keel::as<keel::usize>(raw_idx - 1.0));
-                            ds.x.push_back(verts.elemAsDouble(vi + 0u * nv));
-                            ds.y.push_back(verts.elemAsDouble(vi + 1u * nv));
-                            if (has_z) ds.z.push_back(verts.elemAsDouble(vi + 2u * nv));
+                            ds.x.push_back(vtv[vi + 0u * nv]);
+                            ds.y.push_back(vtv[vi + 1u * nv]);
+                            if (has_z) ds.z.push_back(vtv[vi + 2u * nv]);
                         }
                     }
                 }
@@ -1681,6 +1687,8 @@ void projectStandardAxes(
                 return keel::min(sn - 1u, (i * sn) / dn);
             };
 
+            auto scratch = keel::get_scratch(mr);
+            const auto cdv = cd.viewDouble(scratch);
             if (cd.dims().ndim() >= 3 && cd.dims().dim(2) == 3u) {
                 ds.kind = WireChartKind::ImageRgb;
                 const keel::usize plane = src_r * src_c;
@@ -1693,7 +1701,7 @@ void projectStandardAxes(
                         const keel::usize sb = sr + sc * src_r;
                         const keel::usize db = (r * dst_c + c) * 4u;
                         for (keel::usize ch_i = 0u; ch_i < 3u; ++ch_i) {
-                            keel::f64 v = cd.elemAsDouble(sb + ch_i * plane);
+                            keel::f64 v = cdv[sb + ch_i * plane];
                             if (!is_u8) v *= 255.0;
                             ds.image_pixels[db + ch_i] = keel::as<keel::u8>(keel::clamp(keel::round_i64(v), keel::i64(0), keel::i64(255)));
                         }
@@ -1713,7 +1721,7 @@ void projectStandardAxes(
                         const keel::usize sr = mapImg(r, dst_r, src_r);
                         for (keel::usize c = 0u; c < dst_c; ++c) {
                             const keel::usize sc = mapImg(c, dst_c, src_c);
-                            const keel::f64 v = cd.elemAsDouble(sr + sc * src_r);
+                            const keel::f64 v = cdv[sr + sc * src_r];
                             if (keel::is_finite(v)) {
                                 lo = keel::min(lo, v);
                                 hi = keel::max(hi, v);
@@ -1736,7 +1744,7 @@ void projectStandardAxes(
                     const keel::usize sr = mapImg(r, dst_r, src_r);
                     for (keel::usize c = 0u; c < dst_c; ++c) {
                         const keel::usize sc = mapImg(c, dst_c, src_c);
-                        const keel::f64 v = cd.elemAsDouble(sr + sc * src_r);
+                        const keel::f64 v = cdv[sr + sc * src_r];
                         if (!keel::is_finite(v)) {
                             ds.image_pixels[r * dst_c + c] = 255u;
                         } else if (scaled) {
