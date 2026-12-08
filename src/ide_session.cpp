@@ -3,6 +3,7 @@
 #include "ide_figure_service.hpp"
 
 #include <keel/algo.h>
+#include <keel/arena.h>
 #include <keel/format.h>
 #include <keel/math.h>
 #include <keel/memory.h>
@@ -132,12 +133,12 @@ constexpr keel::usize kMaxInspectCellArrayCells = 10000u;
 
 [[nodiscard]] keel::String buildValuePreview(const Value& val) {
     const ValueType vt = val.type();
-    if (vt == ValueType::EMPTY || (val.isEmpty() && !val.isStruct() && !val.isCell() && !val.isString() && !val.isChar())) {
+    if (vt == ValueType::EMPTY || (val.isEmpty() && !val.isStruct() && !val.isCell() && !val.isText())) {
         return keel::String::from("[]");
     }
     if (val.isScalar()) {
         if (vt == ValueType::DOUBLE) return formatCompactDouble(val.toScalar());
-        if (vt == ValueType::SINGLE) return formatCompactDouble(val.elemAsDouble(0u));
+        if (vt == ValueType::SINGLE) return formatCompactDouble(val.toScalar());
         if (vt == ValueType::LOGICAL) return keel::String::from(val.toBool() ? "true" : "false");
         if (vt == ValueType::COMPLEX) return formatComplexScalar(val.toComplex());
         if (isIntegerType(vt)) return formatIntegerAt(val, 0u);
@@ -168,6 +169,8 @@ constexpr keel::usize kMaxInspectCellArrayCells = 10000u;
     keel::String out = keel::format("[{} {}]", formatDimsString(d), mtypeName(vt));
     const keel::usize n = val.numel();
     if (n > 0u && n <= 10u && (isFloatType(vt) || isIntegerType(vt) || vt == ValueType::LOGICAL)) {
+        keel::ArenaTemp scratch = keel::get_scratch();
+        const keel::ArrayRef<keel::f64> dv = isFloatType(vt) ? val.viewDouble(scratch) : keel::ArrayRef<keel::f64>{};
         out.append(" [");
         for (keel::usize i = 0; i < n; ++i) {
             if (i > 0u) out.push_back(' ');
@@ -176,7 +179,7 @@ constexpr keel::usize kMaxInspectCellArrayCells = 10000u;
             } else if (isIntegerType(vt)) {
                 out.append(formatIntegerAt(val, i));
             } else {
-                out.append(formatCompactDouble(val.elemAsDouble(i)));
+                out.append(formatCompactDouble(dv[i]));
             }
         }
         out.push_back(']');
@@ -255,7 +258,9 @@ constexpr keel::usize kMaxInspectCellArrayCells = 10000u;
             for (keel::usize i = start; i < end; ++i) push_val(keel::abs(p[i]));
         }
     } else {
-        for (keel::usize i = start; i < end; ++i) push_val(val.elemAsDouble(i));
+        keel::ArenaTemp scratch = keel::get_scratch();
+        const keel::ArrayRef<keel::f64> dv = val.viewDouble(scratch);
+        for (keel::usize i = start; i < end; ++i) push_val(dv[i]);
     }
 
     out.has_nan = has_nan;

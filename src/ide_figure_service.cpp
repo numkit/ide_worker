@@ -15,15 +15,6 @@
 #include <numkit/graphics/figure_render_state.hpp>
 #include <numkit/graphics/graphics_scene.hpp>
 
-namespace numkit::gfx {
-bool projectSceneFigureToRenderState(
-    const GraphicsScene& scene,
-    NodeId figId,
-    FigureState& out,
-    keel::Allocator* mr
-);
-} // namespace numkit::gfx
-
 namespace numkit::ide {
 
 namespace {
@@ -42,28 +33,32 @@ namespace {
     if (!v.isNumeric() || v.numel() < 3u) {
         return false;
     }
+    keel::ArenaTemp scratch = keel::get_scratch();
+    const keel::ArrayRef<keel::f64> dv = v.viewDouble(scratch);
     out = WireRgb(
-        clampByte01(v.elemAsDouble(0u)),
-        clampByte01(v.elemAsDouble(1u)),
-        clampByte01(v.elemAsDouble(2u))
+        clampByte01(dv[0u]),
+        clampByte01(dv[1u]),
+        clampByte01(dv[2u])
     );
     return true;
 }
 
-/// Zero-overhead fast reader for 1D numeric `Value`s (direct `double*` pointer when DOUBLE, or implicit `1..N`).
+/// Zero-overhead fast reader for 1D numeric `Value`s (direct `double*` pointer when DOUBLE, converted buffer otherwise, or implicit `1..N`).
 struct FastVecReader {
-    const Value* val = nullptr;
     const keel::f64* dbl = nullptr;
+    keel::Array<keel::f64> owned;
     keel::usize len = 0u;
     bool implicit_1_to_n = false;
 
-    static FastVecReader fromValue(const Value& v, keel::usize fallback_len = 0u) noexcept {
+    static FastVecReader fromValue(const Value& v, keel::usize fallback_len = 0u) {
         FastVecReader r;
         if (v.isNumeric() && !v.isEmpty()) {
-            r.val = &v;
             r.len = v.numel();
             if (v.type() == ValueType::DOUBLE) {
                 r.dbl = v.doubleData();
+            } else {
+                r.owned.resize(r.len);
+                v.copyAsDouble(r.owned.data());
             }
         } else if (fallback_len > 0u) {
             r.len = fallback_len;
@@ -83,10 +78,15 @@ struct FastVecReader {
         if (implicit_1_to_n) {
             return keel::as<keel::f64>(idx + 1u);
         }
-        if (dbl != nullptr) {
-            return dbl[idx];
+        if (idx < len) {
+            if (dbl != nullptr) {
+                return dbl[idx];
+            }
+            if (idx < owned.size()) {
+                return owned[idx];
+            }
         }
-        return (val != nullptr && idx < len) ? val->elemAsDouble(idx) : keel::Limits<keel::f64>::quiet_nan();
+        return keel::Limits<keel::f64>::quiet_nan();
     }
 };
 
@@ -98,6 +98,10 @@ struct FastVecReader {
         for (keel::usize i = 0u; i < r.len; ++i) {
             out[i] = r.dbl[i];
         }
+    } else if (!r.owned.empty()) {
+        for (keel::usize i = 0u; i < r.len; ++i) {
+            out[i] = r.owned[i];
+        }
     } else {
         for (keel::usize i = 0u; i < r.len; ++i) {
             out[i] = r.at(i);
@@ -107,19 +111,27 @@ struct FastVecReader {
 }
 
 [[nodiscard]] keel::Array<keel::f64> extractVec1D(const Value& v) {
-    return copyAllVec(FastVecReader::fromValue(v));
+    keel::Array<keel::f64> out;
+    if (!v.isNumeric() || v.isEmpty()) return out;
+    out.resize(v.numel());
+    v.copyAsDouble(out.data());
+    return out;
 }
 
 [[nodiscard]] keel::String safeValueToString(const Value& v) {
     if (v.isEmpty()) return {};
-    if (v.isChar() || v.isString()) {
+    if (v.isText()) {
         return v.toString();
     }
     if (v.type() == ValueType::LOGICAL && v.logicalData() != nullptr) {
         return keel::String::from(v.logicalData()[0u] ? "on" : "off");
     }
     if (v.isNumeric() && v.isScalar()) {
-        return keel::format("{}", v.elemAsDouble(0u));
+        if (!v.isComplex()) {
+            return keel::format("{}", v.toScalar());
+        }
+        keel::ArenaTemp scratch = keel::get_scratch();
+        return keel::format("{}", v.viewDouble(scratch)[0u]);
     }
     return {};
 }
@@ -144,7 +156,11 @@ struct FastVecReader {
     if (!scene.hasProperty(id, prop)) return fallback;
     const Value v = scene.getProperty(id, prop, mr);
     if (!v.isNumeric() || v.isEmpty()) return fallback;
-    return v.elemAsDouble(0u);
+    if (v.isScalar() && !v.isComplex()) {
+        return v.toScalar();
+    }
+    keel::ArenaTemp scratch = keel::get_scratch(mr);
+    return v.viewDouble(scratch)[0u];
 }
 
 [[nodiscard]] keel::Array<keel::String> extractStringList(const Value& v) {
@@ -155,7 +171,7 @@ struct FastVecReader {
         for (keel::usize i = 0u; i < v.numel(); ++i) {
             out.push_back(safeValueToString(v.cellAt(i)));
         }
-    } else if (v.isChar() || v.isString()) {
+    } else if (v.isText()) {
         if (v.isString() && v.numel() > 1u) {
             out.reserve(v.numel());
             for (keel::usize i = 0u; i < v.numel(); ++i) {
@@ -192,7 +208,7 @@ void parseColorProp(
         out_mode = WireColorMode::Fixed;
         return;
     }
-    if (v.isChar() || v.isString()) {
+    if (v.isText()) {
         const keel::String s = v.toString();
         if (eqNoCase(s.as_ref(), "none"))   out_mode = WireColorMode::None;
         else if (eqNoCase(s.as_ref(), "flat"))   out_mode = WireColorMode::Flat;
@@ -242,13 +258,15 @@ void buildColormapLut256(
         const Value cm = scene.getProperty(oid, "Colormap", mr);
         if (cm.isNumeric() && cm.dims().cols() == 3u && cm.dims().rows() >= 2u) {
             const keel::usize rows = cm.dims().rows();
+            keel::ArenaTemp scratch = keel::get_scratch(mr);
+            const keel::ArrayRef<keel::f64> cmv = cm.viewDouble(scratch);
             keel::Array<WireRgb> src;
             src.resize(rows);
             for (keel::usize r = 0u; r < rows; ++r) {
                 src[r] = WireRgb(
-                    clampByte01(cm.elemAsDouble(r + 0u * rows)),
-                    clampByte01(cm.elemAsDouble(r + 1u * rows)),
-                    clampByte01(cm.elemAsDouble(r + 2u * rows))
+                    clampByte01(cmv[r + 0u * rows]),
+                    clampByte01(cmv[r + 1u * rows]),
+                    clampByte01(cmv[r + 2u * rows])
                 );
             }
             resampleTable(src.data(), rows);
@@ -514,6 +532,8 @@ void decimateScatter2D(
     const bool rgb_cdata = cdata_val.isNumeric() && cdata_val.dims().rows() == n && cdata_val.dims().cols() == 3u && n > 1u;
     const bool vec_cdata = !rgb_cdata && cdata_val.isNumeric() && cdata_val.numel() == n && !(cdata_val.dims().rows() == 1u && cdata_val.dims().cols() == 3u && n == 3u);
     const FastVecReader cr = vec_cdata ? FastVecReader::fromValue(cdata_val) : FastVecReader{};
+    keel::ArenaTemp cdata_scratch = keel::get_scratch();
+    const keel::ArrayRef<keel::f64> rgb_cdv = rgb_cdata ? cdata_val.viewDouble(cdata_scratch) : keel::ArrayRef<keel::f64>{};
 
     constexpr keel::usize kExactScatterMax = 25000u;
     if (n <= kExactScatterMax) {
@@ -525,9 +545,9 @@ void decimateScatter2D(
             dst.cdata_cols = 3u;
             dst.cdata.resize(n * 3u);
             for (keel::usize i = 0u; i < n; ++i) {
-                dst.cdata[i * 3u + 0u] = cdata_val.elemAsDouble(i + 0u * n);
-                dst.cdata[i * 3u + 1u] = cdata_val.elemAsDouble(i + 1u * n);
-                dst.cdata[i * 3u + 2u] = cdata_val.elemAsDouble(i + 2u * n);
+                dst.cdata[i * 3u + 0u] = rgb_cdv[i + 0u * n];
+                dst.cdata[i * 3u + 1u] = rgb_cdv[i + 1u * n];
+                dst.cdata[i * 3u + 2u] = rgb_cdv[i + 2u * n];
             }
         } else if (vec_cdata) {
             dst.cdata_cols = 1u;
@@ -568,9 +588,9 @@ void decimateScatter2D(
         if (is_3d) dst.z.push_back(zr.at(i));
         if (vec_size) dst.sizes.push_back(sr.at(i));
         if (rgb_cdata) {
-            dst.cdata.push_back(cdata_val.elemAsDouble(i + 0u * n));
-            dst.cdata.push_back(cdata_val.elemAsDouble(i + 1u * n));
-            dst.cdata.push_back(cdata_val.elemAsDouble(i + 2u * n));
+            dst.cdata.push_back(rgb_cdv[i + 0u * n]);
+            dst.cdata.push_back(rgb_cdv[i + 1u * n]);
+            dst.cdata.push_back(rgb_cdv[i + 2u * n]);
         } else if (vec_cdata) {
             dst.cdata.push_back(cr.at(i));
         }
@@ -665,11 +685,14 @@ void computeBoxSummaries(
 
     const keel::usize rows = y_val.dims().rows();
     const keel::usize cols = y_val.dims().cols();
+    keel::ArenaTemp scratch = keel::get_scratch();
+    const keel::ArrayRef<keel::f64> yv_dbl = y_val.viewDouble(scratch);
     if (x_val.isNumeric() && !x_val.isEmpty() && x_val.numel() == y_val.numel()) {
+        const keel::ArrayRef<keel::f64> xv_dbl = x_val.viewDouble(scratch);
         // Grouped by distinct X values
         keel::Array<keel::f64> groups;
-        for (keel::usize i = 0u; i < x_val.numel(); ++i) {
-            const keel::f64 gx = x_val.elemAsDouble(i);
+        for (keel::usize i = 0u; i < xv_dbl.size(); ++i) {
+            const keel::f64 gx = xv_dbl[i];
             if (!keel::is_finite(gx)) continue;
             bool exists = false;
             for (keel::usize k = 0u; k < groups.size(); ++k) {
@@ -686,9 +709,9 @@ void computeBoxSummaries(
         }
         for (keel::usize g = 0u; g < groups.size(); ++g) {
             keel::Array<keel::f64> sample;
-            for (keel::usize i = 0u; i < y_val.numel(); ++i) {
-                if (x_val.elemAsDouble(i) == groups[g]) {
-                    const keel::f64 yv = y_val.elemAsDouble(i);
+            for (keel::usize i = 0u; i < yv_dbl.size(); ++i) {
+                if (xv_dbl[i] == groups[g]) {
+                    const keel::f64 yv = yv_dbl[i];
                     if (keel::is_finite(yv)) sample.push_back(yv);
                 }
             }
@@ -701,9 +724,9 @@ void computeBoxSummaries(
 
     if (rows == 1u || cols == 1u) {
         keel::Array<keel::f64> sample;
-        sample.reserve(y_val.numel());
-        for (keel::usize i = 0u; i < y_val.numel(); ++i) {
-            const keel::f64 yv = y_val.elemAsDouble(i);
+        sample.reserve(yv_dbl.size());
+        for (keel::usize i = 0u; i < yv_dbl.size(); ++i) {
+            const keel::f64 yv = yv_dbl[i];
             if (keel::is_finite(yv)) sample.push_back(yv);
         }
         out_boxes.push_back(summarizeSample(sample, 1.0, 0.5));
@@ -712,7 +735,7 @@ void computeBoxSummaries(
             keel::Array<keel::f64> sample;
             sample.reserve(rows);
             for (keel::usize r = 0u; r < rows; ++r) {
-                const keel::f64 yv = y_val.elemAsDouble(r + c * rows);
+                const keel::f64 yv = yv_dbl[r + c * rows];
                 if (keel::is_finite(yv)) sample.push_back(yv);
             }
             out_boxes.push_back(summarizeSample(sample, keel::as<keel::f64>(c + 1u), 0.5));
@@ -744,6 +767,12 @@ void extractGrid2DDownsampled(
     const bool y_is_mat = y_val.isNumeric() && y_val.dims().rows() == src_r && y_val.dims().cols() == src_c;
     const bool has_c_mat = c_val.isNumeric() && c_val.dims().rows() == src_r && c_val.dims().cols() == src_c;
 
+    keel::ArenaTemp scratch = keel::get_scratch();
+    const keel::ArrayRef<keel::f64> zv_dbl = z_val.viewDouble(scratch);
+    const keel::ArrayRef<keel::f64> xv_dbl = x_val.isNumeric() ? x_val.viewDouble(scratch) : keel::ArrayRef<keel::f64>{};
+    const keel::ArrayRef<keel::f64> yv_dbl = y_val.isNumeric() ? y_val.viewDouble(scratch) : keel::ArrayRef<keel::f64>{};
+    const keel::ArrayRef<keel::f64> cv_dbl = has_c_mat ? c_val.viewDouble(scratch) : keel::ArrayRef<keel::f64>{};
+
     auto mapIdx = [](keel::usize i, keel::usize dst_n, keel::usize src_n) -> keel::usize {
         if (dst_n <= 1u || src_n <= 1u) return 0u;
         return keel::min(src_n - 1u, (i * (src_n - 1u)) / (dst_n - 1u));
@@ -756,15 +785,15 @@ void extractGrid2DDownsampled(
             const keel::usize sr = mapIdx(r, dst_r, src_r);
             for (keel::usize c = 0u; c < dst_c; ++c) {
                 const keel::usize sc = mapIdx(c, dst_c, src_c);
-                dst.x[r * dst_c + c] = x_val.elemAsDouble(sr + sc * src_r);
+                dst.x[r * dst_c + c] = xv_dbl[sr + sc * src_r];
             }
         }
     } else {
         dst.x.resize(dst_c);
         for (keel::usize c = 0u; c < dst_c; ++c) {
             const keel::usize sc = mapIdx(c, dst_c, src_c);
-            dst.x[c] = (x_val.isNumeric() && sc < x_val.numel())
-                ? x_val.elemAsDouble(sc)
+            dst.x[c] = (x_val.isNumeric() && sc < xv_dbl.size())
+                ? xv_dbl[sc]
                 : keel::as<keel::f64>(sc + 1u);
         }
     }
@@ -775,15 +804,15 @@ void extractGrid2DDownsampled(
             const keel::usize sr = mapIdx(r, dst_r, src_r);
             for (keel::usize c = 0u; c < dst_c; ++c) {
                 const keel::usize sc = mapIdx(c, dst_c, src_c);
-                dst.y[r * dst_c + c] = y_val.elemAsDouble(sr + sc * src_r);
+                dst.y[r * dst_c + c] = yv_dbl[sr + sc * src_r];
             }
         }
     } else {
         dst.y.resize(dst_r);
         for (keel::usize r = 0u; r < dst_r; ++r) {
             const keel::usize sr = mapIdx(r, dst_r, src_r);
-            dst.y[r] = (y_val.isNumeric() && sr < y_val.numel())
-                ? y_val.elemAsDouble(sr)
+            dst.y[r] = (y_val.isNumeric() && sr < yv_dbl.size())
+                ? yv_dbl[sr]
                 : keel::as<keel::f64>(sr + 1u);
         }
     }
@@ -800,9 +829,9 @@ void extractGrid2DDownsampled(
         const keel::usize sr = mapIdx(r, dst_r, src_r);
         for (keel::usize c = 0u; c < dst_c; ++c) {
             const keel::usize sc = mapIdx(c, dst_c, src_c);
-            const keel::f64 zv = z_val.elemAsDouble(sr + sc * src_r);
+            const keel::f64 zv = zv_dbl[sr + sc * src_r];
             dst.z[r * dst_c + c] = zv;
-            const keel::f64 cv = has_c_mat ? c_val.elemAsDouble(sr + sc * src_r) : zv;
+            const keel::f64 cv = has_c_mat ? cv_dbl[sr + sc * src_r] : zv;
             if (has_c_mat) {
                 dst.cdata[r * dst_c + c] = cv;
             }
@@ -887,10 +916,12 @@ void projectHeatmapAxes(
     if (scene.hasProperty(hm_id, "Position")) {
         const Value pos = scene.getProperty(hm_id, "Position", mr);
         if (pos.isNumeric() && pos.numel() >= 4u) {
-            ax.pos_left = pos.elemAsDouble(0u);
-            ax.pos_bottom = pos.elemAsDouble(1u);
-            ax.pos_width = pos.elemAsDouble(2u);
-            ax.pos_height = pos.elemAsDouble(3u);
+            keel::ArenaTemp scratch = keel::get_scratch(mr);
+            const keel::ArrayRef<keel::f64> pv = pos.viewDouble(scratch);
+            ax.pos_left = pv[0u];
+            ax.pos_bottom = pv[1u];
+            ax.pos_width = pv[2u];
+            ax.pos_height = pv[3u];
         }
     }
     if (scene.hasProperty(hm_id, "Title")) ax.title = propStr(scene, hm_id, "Title", mr);
@@ -945,9 +976,13 @@ void projectHeatmapAxes(
     keel::f64 chi = ds.c_max;
     if (scene.hasProperty(hm_id, "ColorLimits")) {
         const Value cl = scene.getProperty(hm_id, "ColorLimits", mr);
-        if (cl.isNumeric() && cl.numel() >= 2u && keel::is_finite(cl.elemAsDouble(0u)) && keel::is_finite(cl.elemAsDouble(1u))) {
-            clo = cl.elemAsDouble(0u);
-            chi = cl.elemAsDouble(1u);
+        if (cl.isNumeric() && cl.numel() >= 2u) {
+            keel::ArenaTemp scratch = keel::get_scratch(mr);
+            const keel::ArrayRef<keel::f64> clv = cl.viewDouble(scratch);
+            if (keel::is_finite(clv[0u]) && keel::is_finite(clv[1u])) {
+                clo = clv[0u];
+                chi = clv[1u];
+            }
         }
     }
     ax.c_lo = clo;
@@ -993,10 +1028,12 @@ void projectStandardAxes(
     if (scene.hasProperty(ax_id, "Position")) {
         const Value pos = scene.getProperty(ax_id, "Position", mr);
         if (pos.isNumeric() && pos.numel() >= 4u) {
-            dst.pos_left = pos.elemAsDouble(0u);
-            dst.pos_bottom = pos.elemAsDouble(1u);
-            dst.pos_width = pos.elemAsDouble(2u);
-            dst.pos_height = pos.elemAsDouble(3u);
+            keel::ArenaTemp scratch = keel::get_scratch(mr);
+            const keel::ArrayRef<keel::f64> pv = pos.viewDouble(scratch);
+            dst.pos_left = pv[0u];
+            dst.pos_bottom = pv[1u];
+            dst.pos_width = pv[2u];
+            dst.pos_height = pv[3u];
         }
     }
 
@@ -1017,8 +1054,10 @@ void projectStandardAxes(
         if (!scene.hasProperty(id, prop)) return false;
         const Value lv = scene.getProperty(id, prop, mr);
         if (!lv.isNumeric() || lv.numel() < 2u) return false;
-        const keel::f64 lo = lv.elemAsDouble(0u);
-        const keel::f64 hi = lv.elemAsDouble(1u);
+        keel::ArenaTemp scratch = keel::get_scratch(mr);
+        const keel::ArrayRef<keel::f64> lvv = lv.viewDouble(scratch);
+        const keel::f64 lo = lvv[0u];
+        const keel::f64 hi = lvv[1u];
         if (keel::is_finite(lo) && keel::is_finite(hi) && hi > lo) {
             lo_out = lo;
             hi_out = hi;
@@ -1091,20 +1130,28 @@ void projectStandardAxes(
 
         if (eqNoCase(propStr(scene, ax_id, "DataAspectRatioMode", mr).as_ref(), "manual")) {
             const Value dar = scene.getProperty(ax_id, "DataAspectRatio", mr);
-            if (dar.isNumeric() && dar.numel() >= 2u && dar.elemAsDouble(0u) > 0.0 && dar.elemAsDouble(1u) > 0.0) {
-                dst.has_data_aspect = true;
-                dst.dar_x = dar.elemAsDouble(0u);
-                dst.dar_y = dar.elemAsDouble(1u);
-                if (dar.numel() >= 3u && dar.elemAsDouble(2u) > 0.0) dst.dar_z = dar.elemAsDouble(2u);
+            if (dar.isNumeric() && dar.numel() >= 2u) {
+                keel::ArenaTemp scratch = keel::get_scratch(mr);
+                const keel::ArrayRef<keel::f64> dv = dar.viewDouble(scratch);
+                if (dv[0u] > 0.0 && dv[1u] > 0.0) {
+                    dst.has_data_aspect = true;
+                    dst.dar_x = dv[0u];
+                    dst.dar_y = dv[1u];
+                    if (dv.size() >= 3u && dv[2u] > 0.0) dst.dar_z = dv[2u];
+                }
             }
         }
         if (eqNoCase(propStr(scene, ax_id, "PlotBoxAspectRatioMode", mr).as_ref(), "manual")) {
             const Value pba = scene.getProperty(ax_id, "PlotBoxAspectRatio", mr);
-            if (pba.isNumeric() && pba.numel() >= 2u && pba.elemAsDouble(0u) > 0.0 && pba.elemAsDouble(1u) > 0.0) {
-                dst.has_pba = true;
-                dst.pba_x = pba.elemAsDouble(0u);
-                dst.pba_y = pba.elemAsDouble(1u);
-                if (pba.numel() >= 3u && pba.elemAsDouble(2u) > 0.0) dst.pba_z = pba.elemAsDouble(2u);
+            if (pba.isNumeric() && pba.numel() >= 2u) {
+                keel::ArenaTemp scratch = keel::get_scratch(mr);
+                const keel::ArrayRef<keel::f64> pv = pba.viewDouble(scratch);
+                if (pv[0u] > 0.0 && pv[1u] > 0.0) {
+                    dst.has_pba = true;
+                    dst.pba_x = pv[0u];
+                    dst.pba_y = pv[1u];
+                    if (pv.size() >= 3u && pv[2u] > 0.0) dst.pba_z = pv[2u];
+                }
             }
         }
 
@@ -1157,8 +1204,10 @@ void projectStandardAxes(
         if (scene.hasProperty(ax_id, "View")) {
             const Value vv = scene.getProperty(ax_id, "View", mr);
             if (vv.isNumeric() && vv.numel() >= 2u) {
-                dst.view_az = vv.elemAsDouble(0u);
-                dst.view_el = vv.elemAsDouble(1u);
+                keel::ArenaTemp scratch = keel::get_scratch(mr);
+                const keel::ArrayRef<keel::f64> vvv = vv.viewDouble(scratch);
+                dst.view_az = vvv[0u];
+                dst.view_el = vvv[1u];
             }
         }
         dst.is_3d = !(keel::abs(dst.view_az) < 1e-6 && keel::abs(dst.view_el - 90.0) < 1e-6);
@@ -1506,13 +1555,17 @@ void projectStandardAxes(
             ds.raw_point_count = 4u;
             const Value pos = scene.getProperty(cid, "Position", mr);
             if (pos.isNumeric() && pos.numel() >= 4u) {
-                for (keel::usize k = 0u; k < 4u; ++k) ds.x.push_back(pos.elemAsDouble(k));
+                keel::ArenaTemp scratch = keel::get_scratch(mr);
+                const keel::ArrayRef<keel::f64> pv = pos.viewDouble(scratch);
+                for (keel::usize k = 0u; k < 4u; ++k) ds.x.push_back(pv[k]);
             }
             if (scene.hasProperty(cid, "Curvature")) {
                 const Value cv = scene.getProperty(cid, "Curvature", mr);
                 if (cv.isNumeric() && cv.numel() >= 1u) {
-                    ds.aux1.push_back(cv.elemAsDouble(0u));
-                    ds.aux1.push_back(cv.numel() >= 2u ? cv.elemAsDouble(1u) : cv.elemAsDouble(0u));
+                    keel::ArenaTemp scratch = keel::get_scratch(mr);
+                    const keel::ArrayRef<keel::f64> cvv = cv.viewDouble(scratch);
+                    ds.aux1.push_back(cvv[0u]);
+                    ds.aux1.push_back(cvv.size() >= 2u ? cvv[1u] : cvv[0u]);
                 }
             }
             break;
@@ -1648,7 +1701,7 @@ void projectStandardAxes(
                 ds.contour_filled = eqNoCase(propStr(scene, cid, "Fill", mr).as_ref(), "on");
             } else if (ds.face_mode != WireColorMode::None && scene.hasProperty(cid, "FaceColor")) {
                 const Value fc = scene.getProperty(cid, "FaceColor", mr);
-                if (fc.isNumeric() || ((fc.isChar() || fc.isString()) && !eqNoCase(safeValueToString(fc).as_ref(), "none"))) {
+                if (fc.isNumeric() || (fc.isText() && !eqNoCase(safeValueToString(fc).as_ref(), "none"))) {
                     ds.contour_filled = true;
                 }
             }
@@ -1762,9 +1815,11 @@ void projectStandardAxes(
             ds.kind = WireChartKind::Text;
             const Value pos = scene.getProperty(cid, "Position", mr);
             if (pos.isNumeric() && pos.numel() >= 2u) {
-                ds.x.push_back(pos.elemAsDouble(0u));
-                ds.y.push_back(pos.elemAsDouble(1u));
-                if (pos.numel() >= 3u) ds.z.push_back(pos.elemAsDouble(2u));
+                keel::ArenaTemp scratch = keel::get_scratch(mr);
+                const keel::ArrayRef<keel::f64> pv = pos.viewDouble(scratch);
+                ds.x.push_back(pv[0u]);
+                ds.y.push_back(pv[1u]);
+                if (pv.size() >= 3u) ds.z.push_back(pv[2u]);
             }
             ds.label = propStr(scene, cid, "String", mr);
             const keel::f64 tfs = scene.fontSizeInPoints(cid, mr);
@@ -1923,8 +1978,10 @@ FigureViewResponse buildFigureViewResponse(
     if (scene.hasProperty(fig_id, "Position")) {
         const Value fpos = scene.getProperty(fig_id, "Position", mr);
         if (fpos.isNumeric() && fpos.numel() >= 4u) {
-            const keel::f64 fw = fpos.elemAsDouble(2u);
-            const keel::f64 fh = fpos.elemAsDouble(3u);
+            keel::ArenaTemp scratch = keel::get_scratch(mr);
+            const keel::ArrayRef<keel::f64> pv = fpos.viewDouble(scratch);
+            const keel::f64 fw = pv[2u];
+            const keel::f64 fh = pv[3u];
             if (fw > 0.0 && fh > 0.0) {
                 resp.fig_width = fw;
                 resp.fig_height = fh;
@@ -1981,13 +2038,15 @@ FigureViewResponse buildFigureViewResponse(
             if (eqNoCase(propStr(scene, cid, "Visible", mr).as_ref(), "off")) continue;
             const Value pos = scene.getProperty(cid, "Position", mr);
             if (!pos.isNumeric() || pos.numel() < 4u) continue;
+            keel::ArenaTemp scratch = keel::get_scratch(mr);
+            const keel::ArrayRef<keel::f64> pv = pos.viewDouble(scratch);
             WireAnnotationData an;
             an.node_id = cid;
             an.shape_type = keel::String::from("textbox");
-            an.x1 = pos.elemAsDouble(0u);
-            an.y1 = pos.elemAsDouble(1u);
-            an.x2 = an.x1 + pos.elemAsDouble(2u);
-            an.y2 = an.y1 + pos.elemAsDouble(3u);
+            an.x1 = pv[0u];
+            an.y1 = pv[1u];
+            an.x2 = an.x1 + pv[2u];
+            an.y2 = an.y1 + pv[3u];
             if (scene.hasProperty(cid, "String")) {
                 an.text = propStr(scene, cid, "String", mr);
             }
@@ -2041,12 +2100,14 @@ FigureHitTestResponse handleFigureHitTest(
             const keel::i64 ri = keel::clamp<keel::i64>(keel::round_i64(req.query_y) - 1, 0, keel::as<keel::i64>(rows) - 1);
             const keel::usize r = keel::as<keel::usize>(ri);
             const keel::usize c = keel::as<keel::usize>(ci);
+            keel::ArenaTemp scratch = keel::get_scratch(mr);
+            const keel::ArrayRef<keel::f64> cdv = cd.viewDouble(scratch);
             resp.found = true;
             resp.series_node_id = req.axes_node_id;
             resp.point_index = r + c * rows;
             resp.exact_x = keel::as<keel::f64>(c + 1u);
             resp.exact_y = keel::as<keel::f64>(r + 1u);
-            resp.exact_c = cd.elemAsDouble(r + c * rows);
+            resp.exact_c = cdv[r + c * rows];
             resp.has_c = true;
             resp.series_label = keel::String::from("Heatmap");
         }
@@ -2083,10 +2144,13 @@ FigureHitTestResponse handleFigureHitTest(
             if (rows > 0u && cols > 0u) {
                 const Value xv = scene.getProperty(cid, "XData", mr);
                 const Value yv = scene.getProperty(cid, "YData", mr);
-                const keel::f64 x0 = (xv.numel() >= 1u) ? xv.elemAsDouble(0u) : 1.0;
-                const keel::f64 x1 = (xv.numel() >= 2u) ? xv.elemAsDouble(xv.numel() - 1u) : keel::as<keel::f64>(cols);
-                const keel::f64 y0 = (yv.numel() >= 1u) ? yv.elemAsDouble(0u) : 1.0;
-                const keel::f64 y1 = (yv.numel() >= 2u) ? yv.elemAsDouble(yv.numel() - 1u) : keel::as<keel::f64>(rows);
+                keel::ArenaTemp scratch = keel::get_scratch(mr);
+                const keel::ArrayRef<keel::f64> xvv = xv.viewDouble(scratch);
+                const keel::ArrayRef<keel::f64> yvv = yv.viewDouble(scratch);
+                const keel::f64 x0 = (xvv.size() >= 1u) ? xvv[0u] : 1.0;
+                const keel::f64 x1 = (xvv.size() >= 2u) ? xvv[xvv.size() - 1u] : keel::as<keel::f64>(cols);
+                const keel::f64 y0 = (yvv.size() >= 1u) ? yvv[0u] : 1.0;
+                const keel::f64 y1 = (yvv.size() >= 2u) ? yvv[yvv.size() - 1u] : keel::as<keel::f64>(rows);
                 const keel::f64 tx = (cols > 1u && x1 != x0) ? ((req.query_x - x0) / (x1 - x0)) * keel::as<keel::f64>(cols - 1u) : 0.0;
                 const keel::f64 ty = (rows > 1u && y1 != y0) ? ((req.query_y - y0) / (y1 - y0)) * keel::as<keel::f64>(rows - 1u) : 0.0;
                 const keel::i64 ci = keel::round_i64(tx);
@@ -2094,12 +2158,13 @@ FigureHitTestResponse handleFigureHitTest(
                 if (ci >= 0 && ci < keel::as<keel::i64>(cols) && ri >= 0 && ri < keel::as<keel::i64>(rows)) {
                     const keel::usize r = keel::as<keel::usize>(ri);
                     const keel::usize c = keel::as<keel::usize>(ci);
+                    const keel::ArrayRef<keel::f64> cdv = cd.viewDouble(scratch);
                     resp.found = true;
                     resp.series_node_id = cid;
                     resp.point_index = r + c * rows;
                     resp.exact_x = (cols > 1u) ? (x0 + (x1 - x0) * keel::as<keel::f64>(c) / keel::as<keel::f64>(cols - 1u)) : x0;
                     resp.exact_y = (rows > 1u) ? (y0 + (y1 - y0) * keel::as<keel::f64>(r) / keel::as<keel::f64>(rows - 1u)) : y0;
-                    resp.exact_c = cd.elemAsDouble(r + c * rows);
+                    resp.exact_c = cdv[r + c * rows];
                     resp.has_c = true;
                     resp.series_label = slbl.empty() ? keel::String::from("Image") : slbl.clone();
                     resp.series_color = scol;
