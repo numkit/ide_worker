@@ -14,6 +14,7 @@
 #include <keel/thread.h>
 #include <numkit/core/lexer.hpp>
 #include <numkit/core/parser.hpp>
+#include <numkit/graphics/library.hpp>
 #include <numkit/value/error.hpp>
 
 #include <exception>
@@ -335,23 +336,7 @@ constexpr keel::usize kMaxInspectCellArrayCells = 10000u;
 }
 
 [[nodiscard]] keel::Array<keel::String> collectWorkspaceNames(Engine& engine) {
-    keel::Array<keel::String> names = engine.workspaceVarNames();
-    const Environment& ws = engine.workspaceEnv();
-    Environment& gs = engine.globalsEnv();
-    for (const auto& gname : ws.globalNames()) {
-        const Value* gv = gs.getLocal(gname.as_ref());
-        if (!gv || gv->isDeleted() || gv->isUnset()) continue;
-        bool seen = false;
-        for (const auto& existing : names) {
-            if (existing == gname) {
-                seen = true;
-                break;
-            }
-        }
-        if (!seen) {
-            names.push_back(gname.clone());
-        }
-    }
+    keel::Array<keel::String> names = engine.workspaceVarNames(true);
     keel::sort(names.begin(), names.end());
     return names;
 }
@@ -1114,7 +1099,11 @@ struct IdeSession::MultiClientHub {
 
 IdeSession::IdeSession()
     : debugSession_(engine_)
-    , lastSceneGen_(currentSceneGeneration(engine_)) {}
+    , lastSceneGen_(0u)
+{
+    GraphicsLibrary::install(engine_);
+    lastSceneGen_ = currentSceneGeneration(engine_);
+}
 
 IdeSession::~IdeSession() {
     stopDebugIfActive();
@@ -1706,14 +1695,9 @@ bool IdeSession::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel
         MutateVarResponse resp;
 
         if (mreq.kind == MutateKind::DeleteVar) {
-            if (!engine_.getVariable(mreq.root_name.as_ref())) {
+            if (!engine_.removeVariable(mreq.root_name.as_ref())) {
                 resp.ok = false;
                 resp.error_msg = keel::format("Variable '{}' not found", mreq.root_name);
-            } else {
-                engine_.workspaceEnv().remove(mreq.root_name.as_ref());
-                if (engine_.workspaceEnv().isGlobal(mreq.root_name.as_ref())) {
-                    engine_.globalsEnv().remove(mreq.root_name.as_ref());
-                }
             }
         } else if (mreq.kind == MutateKind::RenameVar || mreq.kind == MutateKind::DuplicateVar) {
             const Value* src = engine_.getVariable(mreq.root_name.as_ref());
@@ -1727,7 +1711,7 @@ bool IdeSession::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel
                 Value copy = *src;
                 engine_.setVariable(mreq.new_name.as_ref(), keel::move(copy));
                 if (mreq.kind == MutateKind::RenameVar) {
-                    engine_.workspaceEnv().remove(mreq.root_name.as_ref());
+                    (void)engine_.removeVariable(mreq.root_name.as_ref());
                 }
             }
         } else if (mreq.kind == MutateKind::SetCellExpr) {

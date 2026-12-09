@@ -1,6 +1,6 @@
 #pragma once
 
-#include <numkit/core/standard_engine.hpp>
+#include <numkit/bundle/standard_engine.hpp>
 #include <numkit/ide/ide_protocol.hpp>
 
 namespace numkit::ide {
