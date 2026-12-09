@@ -33,7 +33,8 @@ constexpr keel::usize kMaxInspectCellArrayCells = 10000u;
     case ValueType::EMPTY:       return WireDType::Empty;
     case ValueType::DOUBLE:      return WireDType::Float64;
     case ValueType::SINGLE:      return WireDType::Float32;
-    case ValueType::COMPLEX:     return WireDType::Complex64;
+    case ValueType::COMPLEX:
+    case ValueType::COMPLEX_SINGLE: return WireDType::Complex64;
     case ValueType::LOGICAL:     return WireDType::Logical;
     case ValueType::CHAR:        return WireDType::Char;
     case ValueType::INT8:        return WireDType::Int8;
@@ -140,7 +141,7 @@ constexpr keel::usize kMaxInspectCellArrayCells = 10000u;
         if (vt == ValueType::DOUBLE) return formatCompactDouble(val.toScalar());
         if (vt == ValueType::SINGLE) return formatCompactDouble(val.toScalar());
         if (vt == ValueType::LOGICAL) return keel::String::from(val.toBool() ? "true" : "false");
-        if (vt == ValueType::COMPLEX) return formatComplexScalar(val.toComplex());
+        if (vt == ValueType::COMPLEX || vt == ValueType::COMPLEX_SINGLE) return formatComplexScalar(val.toComplex());
         if (isIntegerType(vt)) return formatIntegerAt(val, 0u);
         if (vt == ValueType::CHAR) return keel::format("'{}'", val.toString());
         if (vt == ValueType::STRING) {
@@ -256,6 +257,12 @@ constexpr keel::usize kMaxInspectCellArrayCells = 10000u;
         const keel::c64* p = val.complexData();
         if (p) {
             for (keel::usize i = start; i < end; ++i) push_val(keel::abs(p[i]));
+        }
+    } else if (vt == ValueType::COMPLEX_SINGLE) {
+        const keel::c32* p = val.complexSingleData();
+        if (p) {
+            for (keel::usize i = start; i < end; ++i)
+                push_val(keel::as<keel::f64>(keel::abs(p[i])));
         }
     } else {
         keel::ArenaTemp scratch = keel::get_scratch();
@@ -791,7 +798,22 @@ void handleGetVarTile(
         const void* raw = val->rawData();
         const keel::usize total_bytes = tr * tc * elem_bytes;
         resp.raw_bytes.resize(total_bytes);
-        if (raw) {
+        if (val->type() == ValueType::COMPLEX_SINGLE) {
+            const keel::c32* src = val->complexSingleData();
+            keel::c64* dst = reinterpret_cast<keel::c64*>(resp.raw_bytes.data());
+            if (src) {
+                for (keel::usize c = 0u; c < tc; ++c) {
+                    const keel::usize src_elem_off = page_off + (c0 + c) * total_rows + r0;
+                    for (keel::usize r = 0u; r < tr; ++r) {
+                        const keel::c32 z = src[src_elem_off + r];
+                        dst[c * tr + r] = keel::c64(keel::as<keel::f64>(z.real()),
+                                                    keel::as<keel::f64>(z.imag()));
+                    }
+                }
+            } else {
+                keel::mem_zero(resp.raw_bytes.data(), total_bytes);
+            }
+        } else if (raw) {
             const keel::u8* src_bytes = static_cast<const keel::u8*>(raw);
             keel::u8* dst_bytes = resp.raw_bytes.data();
             for (keel::usize c = 0u; c < tc; ++c) {
