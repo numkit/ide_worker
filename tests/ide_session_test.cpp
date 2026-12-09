@@ -1,0 +1,1047 @@
+#include <gtest/gtest.h>
+
+#include <keel/fs.h>
+#include <keel/ipc.h>
+#include <keel/math.h>
+#include <keel/process.h>
+#include <keel/thread.h>
+#include <keel/time.h>
+
+#include <numkit/ide/ide_protocol.hpp>
+#include <numkit/ide/ide_session.hpp>
+
+using namespace numkit::ide;
+
+namespace {
+
+struct CollectedMessages {
+    keel::ipc::Frame reply;
+    keel::Array<StdoutChunkEvent> stdouts;
+    keel::Optional<WorkspaceSnapResponse> workspace;
+    keel::Optional<FigureListResponse> figure_list;
+};
+
+CollectedMessages waitForResponse(
+    keel::ipc::IpcChannel& ch,
+    keel::u32 expected_req_id,
+    IdeMsgType expected_type,
+    keel::u64 timeout_ms = 5000ULL
+) {
+    CollectedMessages out;
+    const keel::u64 deadline_ns = keel::monotonic_ns() + timeout_ms * 1000000ULL;
+    for (;;) {
+        const keel::u64 now = keel::monotonic_ns();
+        if (now >= deadline_ns) {
+            ADD_FAILURE() << "Timed out waiting for response frame";
+            return out;
+        }
+        const keel::u64 rem_ms = keel::max<keel::u64>(1ULL, (deadline_ns - now) / 1000000ULL);
+        auto rx = ch.recv_timeout(rem_ms);
+        if (!rx.is_ok()) {
+            ADD_FAILURE() << "recv_timeout failed";
+            return out;
+        }
+        keel::ipc::Frame frame = keel::move(rx.value());
+        const IdeMsgType mt = static_cast<IdeMsgType>(frame.msg_type);
+        if (mt == IdeMsgType::StdoutChunkEvt) {
+            auto evt = decode_stdout_chunk(frame.bytes());
+            EXPECT_TRUE(evt.is_ok());
+            if (!evt.is_ok()) return out;
+            out.stdouts.push_back(keel::move(evt.value()));
+            continue;
+        }
+        if (mt == IdeMsgType::WorkspaceSnapResp && frame.request_id == 0u) {
+            auto ws = decode_workspace_snap(frame.bytes());
+            EXPECT_TRUE(ws.is_ok());
+            if (!ws.is_ok()) return out;
+            out.workspace = keel::move(ws.value());
+            continue;
+        }
+        if (mt == IdeMsgType::DebugStateResp && frame.request_id == 0u) {
+            continue;
+        }
+        if (mt == IdeMsgType::FigureListResp && frame.request_id == 0u) {
+            auto fl = decode_figure_list_resp(frame.bytes());
+            EXPECT_TRUE(fl.is_ok());
+            if (!fl.is_ok()) return out;
+            out.figure_list = keel::move(fl.value());
+            continue;
+        }
+        if (frame.request_id == expected_req_id) {
+            EXPECT_EQ(mt, expected_type);
+            out.reply = keel::move(frame);
+            return out;
+        }
+    }
+}
+
+const WorkspaceVarEntry* findVar(const WorkspaceSnapResponse& ws, keel::StringRef name) {
+    for (keel::usize i = 0u; i < ws.variables.size(); ++i) {
+        if (ws.variables[i].name == name) return &ws.variables[i];
+    }
+    return nullptr;
+}
+
+template <typename T>
+T readTileElem(const VarTileResponse& tile, keel::u32 r, keel::u32 c) {
+    T val{};
+    const keel::usize idx = keel::as<keel::usize>(c) * tile.tile_rows + r;
+    const keel::usize off = idx * sizeof(T);
+    EXPECT_LE(off + sizeof(T), tile.raw_bytes.size());
+    if (off + sizeof(T) <= tile.raw_bytes.size()) {
+        keel::mem_copy(&val, tile.raw_bytes.data() + off, sizeof(T));
+    }
+    return val;
+}
+
+} // namespace
+
+TEST(IdeSessionTest, WorkspaceAndBinaryTilesAllTypes)
+{
+    keel::ipc::ChannelOptions opts{};
+    opts.magic = kIdeMagic;
+    auto pair = keel::ipc::IpcChannel::create_pair(opts);
+    ASSERT_TRUE(pair.is_ok());
+
+    keel::ipc::IpcChannel client = keel::move(pair.value().first);
+    keel::ipc::IpcChannel server = keel::move(pair.value().second);
+
+    IdeSession session;
+    auto thr = keel::Thread::spawn([&]() {
+        (void)session.runBlocking(server);
+    }, "ide-test-worker");
+    ASSERT_TRUE(thr.is_ok());
+
+    keel::u32 req_id = 1u;
+
+    // 1. Evaluate rich workspace types
+    {
+        EvalRequest ereq;
+        ereq.code = keel::String::from(
+            "d_scalar = 42.5;\n"
+            "M = reshape(1:5000, 100, 50);\n"
+            "i64 = int64([9007199254740992, -123]) + int64([1, 0]);\n"
+            "L = [true, false; false, true];\n"
+            "Z = [1+2i, 3-4i];\n"
+            "V3 = reshape(1:60, 4, 5, 3);\n"
+            "ch = 'hello';\n"
+            "str_arr = [\"alpha\", \"beta\"];\n"
+            "s.meta = 'ok';\n"
+            "s.arr(1).mat = magic(10);\n"
+            "s.arr(2).mat = magic(10) * 2;\n"
+            "c = {10, 'abc'; [1 2], true};\n"
+            "disp('workspace_ready');\n"
+        );
+        auto f = encode_eval_req(req_id, ereq);
+        ASSERT_TRUE(f.is_ok());
+        ASSERT_TRUE(client.send(f.value()).is_ok());
+
+        CollectedMessages msg = waitForResponse(client, req_id++, IdeMsgType::EvalResp);
+        auto er = decode_eval_resp(msg.reply.bytes());
+        ASSERT_TRUE(er.is_ok());
+        EXPECT_TRUE(er.value().ok) << er.value().error_msg.c_str();
+        EXPECT_FALSE(er.value().cancelled);
+
+        bool saw_stdout = false;
+        for (keel::usize i = 0u; i < msg.stdouts.size(); ++i) {
+            if (msg.stdouts[i].text.as_ref().find("workspace_ready") != keel::kInvalidIndex) {
+                saw_stdout = true;
+            }
+        }
+        EXPECT_TRUE(saw_stdout);
+
+        ASSERT_TRUE(msg.workspace.has_value());
+        const WorkspaceSnapResponse& ws = *msg.workspace;
+
+        const auto* vd = findVar(ws, "d_scalar");
+        ASSERT_NE(vd, nullptr);
+        EXPECT_EQ(vd->dtype, WireDType::Float64);
+        EXPECT_EQ(vd->kind, VarKind::Scalar);
+
+        const auto* vm = findVar(ws, "M");
+        ASSERT_NE(vm, nullptr);
+        EXPECT_EQ(vm->dtype, WireDType::Float64);
+        EXPECT_EQ(vm->kind, VarKind::Matrix);
+        ASSERT_GE(vm->dims.size(), 2u);
+        EXPECT_EQ(vm->dims[0u], 100u);
+        EXPECT_EQ(vm->dims[1u], 50u);
+        EXPECT_TRUE(vm->stats.has_basic);
+        EXPECT_DOUBLE_EQ(vm->stats.min_val, 1.0);
+        EXPECT_DOUBLE_EQ(vm->stats.max_val, 5000.0);
+
+        const auto* vi64 = findVar(ws, "i64");
+        ASSERT_NE(vi64, nullptr);
+        EXPECT_EQ(vi64->dtype, WireDType::Int64);
+
+        const auto* vv3 = findVar(ws, "V3");
+        ASSERT_NE(vv3, nullptr);
+        EXPECT_EQ(vv3->kind, VarKind::NDArray);
+        ASSERT_EQ(vv3->dims.size(), 3u);
+        EXPECT_EQ(vv3->dims[2u], 3u);
+
+        const auto* vs = findVar(ws, "s");
+        ASSERT_NE(vs, nullptr);
+        EXPECT_EQ(vs->kind, VarKind::Struct);
+
+        const auto* vc = findVar(ws, "c");
+        ASSERT_NE(vc, nullptr);
+        EXPECT_EQ(vc->kind, VarKind::Cell);
+    }
+
+    // 2. Per-page stats on 3D array
+    {
+        VarStatsRequest sreq;
+        sreq.root_name = keel::String::from("V3");
+        sreq.page = 2;
+        auto f = encode_var_stats_req(req_id, sreq);
+        ASSERT_TRUE(f.is_ok());
+        ASSERT_TRUE(client.send(f.value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::VarStatsResp);
+        auto sr = decode_var_stats_resp(msg.reply.bytes());
+        ASSERT_TRUE(sr.is_ok());
+        EXPECT_TRUE(sr.value().stats.has_basic);
+        EXPECT_DOUBLE_EQ(sr.value().stats.min_val, 41.0);
+        EXPECT_DOUBLE_EQ(sr.value().stats.max_val, 60.0);
+    }
+
+    // 3. Binary tile reads: f64 sub-tile, exact i64 (>2^53), c64, logical u8, 3D page 2, string array
+    {
+        VarTileRequest treq;
+        treq.root_name = keel::String::from("M");
+        treq.row0 = 10u;
+        treq.col0 = 5u;
+        treq.rows = 8u;
+        treq.cols = 4u;
+        ASSERT_TRUE(client.send(encode_var_tile_req(req_id, treq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::VarTileResp);
+        auto tr = decode_var_tile_resp(msg.reply.bytes());
+        ASSERT_TRUE(tr.is_ok());
+        EXPECT_EQ(tr.value().dtype, WireDType::Float64);
+        EXPECT_EQ(tr.value().tile_rows, 8u);
+        EXPECT_EQ(tr.value().tile_cols, 4u);
+        // Column-major reshape(1:5000, 100, 50): element (r=10+2, c=5+3) = c*100 + r + 1 = 813
+        EXPECT_DOUBLE_EQ(readTileElem<keel::f64>(tr.value(), 2u, 3u), 813.0);
+    }
+
+    {
+        VarTileRequest treq;
+        treq.root_name = keel::String::from("i64");
+        ASSERT_TRUE(client.send(encode_var_tile_req(req_id, treq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::VarTileResp);
+        auto tr = decode_var_tile_resp(msg.reply.bytes());
+        ASSERT_TRUE(tr.is_ok());
+        EXPECT_EQ(tr.value().dtype, WireDType::Int64);
+        EXPECT_EQ(readTileElem<keel::i64>(tr.value(), 0u, 0u), 9007199254740993LL);
+        EXPECT_EQ(readTileElem<keel::i64>(tr.value(), 0u, 1u), -123LL);
+    }
+
+    {
+        VarTileRequest treq;
+        treq.root_name = keel::String::from("Z");
+        ASSERT_TRUE(client.send(encode_var_tile_req(req_id, treq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::VarTileResp);
+        auto tr = decode_var_tile_resp(msg.reply.bytes());
+        ASSERT_TRUE(tr.is_ok());
+        EXPECT_EQ(tr.value().dtype, WireDType::Complex64);
+        const keel::c64 z0 = readTileElem<keel::c64>(tr.value(), 0u, 0u);
+        const keel::c64 z1 = readTileElem<keel::c64>(tr.value(), 0u, 1u);
+        EXPECT_DOUBLE_EQ(z0.re, 1.0);
+        EXPECT_DOUBLE_EQ(z0.im, 2.0);
+        EXPECT_DOUBLE_EQ(z1.re, 3.0);
+        EXPECT_DOUBLE_EQ(z1.im, -4.0);
+    }
+
+    {
+        VarTileRequest treq;
+        treq.root_name = keel::String::from("L");
+        ASSERT_TRUE(client.send(encode_var_tile_req(req_id, treq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::VarTileResp);
+        auto tr = decode_var_tile_resp(msg.reply.bytes());
+        ASSERT_TRUE(tr.is_ok());
+        EXPECT_EQ(tr.value().dtype, WireDType::Logical);
+        EXPECT_EQ(readTileElem<keel::u8>(tr.value(), 0u, 0u), 1u);
+        EXPECT_EQ(readTileElem<keel::u8>(tr.value(), 1u, 0u), 0u);
+        EXPECT_EQ(readTileElem<keel::u8>(tr.value(), 0u, 1u), 0u);
+        EXPECT_EQ(readTileElem<keel::u8>(tr.value(), 1u, 1u), 1u);
+    }
+
+    {
+        VarTileRequest treq;
+        treq.root_name = keel::String::from("V3");
+        treq.page = 2u;
+        ASSERT_TRUE(client.send(encode_var_tile_req(req_id, treq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::VarTileResp);
+        auto tr = decode_var_tile_resp(msg.reply.bytes());
+        ASSERT_TRUE(tr.is_ok());
+        EXPECT_EQ(tr.value().total_pages, 3u);
+        EXPECT_DOUBLE_EQ(readTileElem<keel::f64>(tr.value(), 0u, 0u), 41.0);
+        EXPECT_DOUBLE_EQ(readTileElem<keel::f64>(tr.value(), 3u, 4u), 60.0);
+    }
+
+    {
+        VarTileRequest treq;
+        treq.root_name = keel::String::from("str_arr");
+        ASSERT_TRUE(client.send(encode_var_tile_req(req_id, treq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::VarTileResp);
+        auto tr = decode_var_tile_resp(msg.reply.bytes());
+        ASSERT_TRUE(tr.is_ok());
+        EXPECT_EQ(tr.value().dtype, WireDType::String);
+        ASSERT_EQ(tr.value().string_cells.size(), 2u);
+        EXPECT_EQ(tr.value().string_cells[0u], "alpha");
+        EXPECT_EQ(tr.value().string_cells[1u], "beta");
+    }
+
+    // 4. Drill-in InspectPath + nested binary tile: s -> .arr -> (2) -> .mat
+    {
+        InspectPathRequest ireq;
+        ireq.root_name = keel::String::from("s");
+        ASSERT_TRUE(client.send(encode_inspect_path_req(req_id, ireq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::InspectPathResp);
+        auto ir = decode_inspect_path_resp(msg.reply.bytes());
+        ASSERT_TRUE(ir.is_ok());
+        EXPECT_EQ(ir.value().node_kind, InspectNodeKind::StructScalar);
+        EXPECT_EQ(ir.value().fields.size(), 2u);
+
+        ireq.path.push_back(InspectStep{StepKind::Field, 0u, keel::String::from("arr")});
+        ASSERT_TRUE(client.send(encode_inspect_path_req(req_id, ireq).value()).is_ok());
+        auto msg2 = waitForResponse(client, req_id++, IdeMsgType::InspectPathResp);
+        auto ir2 = decode_inspect_path_resp(msg2.reply.bytes());
+        ASSERT_TRUE(ir2.is_ok());
+        EXPECT_EQ(ir2.value().node_kind, InspectNodeKind::StructArray);
+        EXPECT_EQ(ir2.value().children.size(), 2u);
+
+        VarTileRequest treq;
+        treq.root_name = keel::String::from("s");
+        treq.path.push_back(InspectStep{StepKind::Field, 0u, keel::String::from("arr")});
+        treq.path.push_back(InspectStep{StepKind::StructElem, 1u, keel::String{}});
+        treq.path.push_back(InspectStep{StepKind::Field, 0u, keel::String::from("mat")});
+        ASSERT_TRUE(client.send(encode_var_tile_req(req_id, treq).value()).is_ok());
+        auto tmsg = waitForResponse(client, req_id++, IdeMsgType::VarTileResp);
+        auto tr = decode_var_tile_resp(tmsg.reply.bytes());
+        ASSERT_TRUE(tr.is_ok());
+        EXPECT_EQ(tr.value().tile_rows, 10u);
+        EXPECT_EQ(tr.value().tile_cols, 10u);
+        // magic(10) top-left is 92, * 2 => 184
+        EXPECT_DOUBLE_EQ(readTileElem<keel::f64>(tr.value(), 0u, 0u), 184.0);
+    }
+
+    // Cell drill-in: c -> {1,2} -> 'abc'
+    {
+        InspectPathRequest ireq;
+        ireq.root_name = keel::String::from("c");
+        ASSERT_TRUE(client.send(encode_inspect_path_req(req_id, ireq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::InspectPathResp);
+        auto ir = decode_inspect_path_resp(msg.reply.bytes());
+        ASSERT_TRUE(ir.is_ok());
+        EXPECT_EQ(ir.value().node_kind, InspectNodeKind::CellArray);
+        ASSERT_EQ(ir.value().children.size(), 4u);
+        // Column-major: (0,0)=0 -> 10, (1,0)=1 -> [1 2], (0,1)=2 -> 'abc'
+        EXPECT_EQ(ir.value().children[2u].preview, "'abc'");
+    }
+
+    // 5. Mutations: SetCellExpr, StructAddField, StructRenameField, StructDeleteField, DeleteVar
+    {
+        MutateVarRequest mreq;
+        mreq.kind = MutateKind::SetCellExpr;
+        mreq.root_name = keel::String::from("M");
+        mreq.row = 0u;
+        mreq.col = 0u;
+        mreq.new_name = keel::String::from("pi");
+        ASSERT_TRUE(client.send(encode_mutate_var_req(req_id, mreq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::MutateVarResp);
+        auto mr = decode_mutate_var_resp(msg.reply.bytes());
+        ASSERT_TRUE(mr.is_ok());
+        EXPECT_TRUE(mr.value().ok) << mr.value().error_msg.c_str();
+
+        VarTileRequest treq;
+        treq.root_name = keel::String::from("M");
+        treq.rows = 1u;
+        treq.cols = 1u;
+        ASSERT_TRUE(client.send(encode_var_tile_req(req_id, treq).value()).is_ok());
+        auto tmsg = waitForResponse(client, req_id++, IdeMsgType::VarTileResp);
+        auto tr = decode_var_tile_resp(tmsg.reply.bytes());
+        ASSERT_TRUE(tr.is_ok());
+        EXPECT_NEAR(readTileElem<keel::f64>(tr.value(), 0u, 0u), keel::kPi, 1e-12);
+    }
+
+    {
+        MutateVarRequest add_f;
+        add_f.kind = MutateKind::StructAddField;
+        add_f.root_name = keel::String::from("s");
+        add_f.new_name = keel::String::from("added");
+        ASSERT_TRUE(client.send(encode_mutate_var_req(req_id, add_f).value()).is_ok());
+        auto m1 = waitForResponse(client, req_id++, IdeMsgType::MutateVarResp);
+        EXPECT_TRUE(decode_mutate_var_resp(m1.reply.bytes()).value().ok);
+
+        MutateVarRequest ren_f;
+        ren_f.kind = MutateKind::StructRenameField;
+        ren_f.root_name = keel::String::from("s");
+        ren_f.target_name = keel::String::from("added");
+        ren_f.new_name = keel::String::from("renamed");
+        ASSERT_TRUE(client.send(encode_mutate_var_req(req_id, ren_f).value()).is_ok());
+        auto m2 = waitForResponse(client, req_id++, IdeMsgType::MutateVarResp);
+        EXPECT_TRUE(decode_mutate_var_resp(m2.reply.bytes()).value().ok);
+
+        InspectPathRequest ireq;
+        ireq.root_name = keel::String::from("s");
+        ASSERT_TRUE(client.send(encode_inspect_path_req(req_id, ireq).value()).is_ok());
+        auto imsg = waitForResponse(client, req_id++, IdeMsgType::InspectPathResp);
+        auto ir = decode_inspect_path_resp(imsg.reply.bytes());
+        ASSERT_TRUE(ir.is_ok());
+        ASSERT_EQ(ir.value().fields.size(), 3u);
+        EXPECT_EQ(ir.value().fields[2u], "renamed");
+
+        MutateVarRequest del_f;
+        del_f.kind = MutateKind::StructDeleteField;
+        del_f.root_name = keel::String::from("s");
+        del_f.target_name = keel::String::from("renamed");
+        ASSERT_TRUE(client.send(encode_mutate_var_req(req_id, del_f).value()).is_ok());
+        auto m3 = waitForResponse(client, req_id++, IdeMsgType::MutateVarResp);
+        EXPECT_TRUE(decode_mutate_var_resp(m3.reply.bytes()).value().ok);
+
+        MutateVarRequest del_v;
+        del_v.kind = MutateKind::DeleteVar;
+        del_v.root_name = keel::String::from("d_scalar");
+        ASSERT_TRUE(client.send(encode_mutate_var_req(req_id, del_v).value()).is_ok());
+        auto m4 = waitForResponse(client, req_id++, IdeMsgType::MutateVarResp);
+        EXPECT_TRUE(decode_mutate_var_resp(m4.reply.bytes()).value().ok);
+        ASSERT_TRUE(m4.workspace.has_value());
+        EXPECT_EQ(findVar(*m4.workspace, "d_scalar"), nullptr);
+    }
+
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::ShutdownReq), req_id).is_ok());
+    (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
+    thr.value().join();
+}
+
+TEST(IdeSessionTest, CancelInfiniteLoopAndRecover)
+{
+    keel::ipc::ChannelOptions opts{};
+    opts.magic = kIdeMagic;
+    auto pair = keel::ipc::IpcChannel::create_pair(opts);
+    ASSERT_TRUE(pair.is_ok());
+
+    keel::ipc::IpcChannel client = keel::move(pair.value().first);
+    keel::ipc::IpcChannel server = keel::move(pair.value().second);
+
+    IdeSession session;
+    auto thr = keel::Thread::spawn([&]() {
+        (void)session.runBlocking(server);
+    }, "ide-cancel-worker");
+    ASSERT_TRUE(thr.is_ok());
+
+    EvalRequest loop_req;
+    loop_req.code = keel::String::from("k = 0; while true; k = k + 1; end");
+    ASSERT_TRUE(client.send(encode_eval_req(1u, loop_req).value()).is_ok());
+
+    keel::sleep_ms(40u);
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::CancelReq), 2u).is_ok());
+
+    bool got_pong = false;
+    bool got_eval = false;
+    const keel::u64 deadline_ns = keel::monotonic_ns() + 2000ULL * 1000000ULL;
+    while (!got_pong || !got_eval) {
+        const keel::u64 now = keel::monotonic_ns();
+        ASSERT_LT(now, deadline_ns) << "Infinite loop did not cancel promptly";
+        auto rx = client.recv_timeout(1500ULL);
+        ASSERT_TRUE(rx.is_ok());
+        const IdeMsgType mt = static_cast<IdeMsgType>(rx.value().msg_type);
+        if (mt == IdeMsgType::PongResp && rx.value().request_id == 2u) {
+            got_pong = true;
+        } else if (mt == IdeMsgType::EvalResp && rx.value().request_id == 1u) {
+            auto er = decode_eval_resp(rx.value().bytes());
+            ASSERT_TRUE(er.is_ok());
+            EXPECT_FALSE(er.value().ok);
+            EXPECT_TRUE(er.value().cancelled);
+            got_eval = true;
+        }
+    }
+
+    // Session must remain healthy after cancel
+    EvalRequest next_req;
+    next_req.code = keel::String::from("after_cancel = 123;");
+    ASSERT_TRUE(client.send(encode_eval_req(3u, next_req).value()).is_ok());
+    auto msg = waitForResponse(client, 3u, IdeMsgType::EvalResp);
+    auto er2 = decode_eval_resp(msg.reply.bytes());
+    ASSERT_TRUE(er2.is_ok());
+    EXPECT_TRUE(er2.value().ok);
+    EXPECT_FALSE(er2.value().cancelled);
+    ASSERT_TRUE(msg.workspace.has_value());
+    const auto* v = findVar(*msg.workspace, "after_cancel");
+    ASSERT_NE(v, nullptr);
+    EXPECT_EQ(v->preview, "123");
+
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::ShutdownReq), 4u).is_ok());
+    (void)waitForResponse(client, 4u, IdeMsgType::PongResp);
+    thr.value().join();
+}
+
+TEST(IdeSessionTest, ChildProcessNamedPipeEndToEnd)
+{
+    auto exe_dir = keel::fs_exe_dir();
+    ASSERT_TRUE(exe_dir.is_ok());
+    const keel::String cli_name = keel::format("numkit{}", keel::process_exe_extension());
+    const keel::String cli_path = keel::path_join(*exe_dir, cli_name);
+    ASSERT_TRUE(keel::fs_exists(cli_path)) << "numkit CLI not found at " << cli_path.c_str();
+
+    const keel::String ep = keel::ipc::make_unique_endpoint("nk-ide-e2e");
+    keel::ipc::ChannelOptions opts{};
+    opts.magic = kIdeMagic;
+    auto listener_res = keel::ipc::IpcListener::bind(ep.as_ref(), opts);
+    ASSERT_TRUE(listener_res.is_ok());
+    keel::ipc::IpcListener listener = keel::move(listener_res.value());
+
+    const keel::StringRef argv[] = {
+        cli_path.as_ref(),
+        "--ide-connect",
+        ep.as_ref(),
+    };
+    auto child_res = keel::ChildProcess::spawn(keel::ArrayRef<keel::StringRef>(argv, 3u));
+    ASSERT_TRUE(child_res.is_ok());
+    keel::ChildProcess child = keel::move(child_res.value());
+
+    auto ch_res = listener.accept_timeout(5000ULL);
+    ASSERT_TRUE(ch_res.is_ok());
+    keel::ipc::IpcChannel ch = keel::move(ch_res.value());
+
+    EvalRequest ereq;
+    ereq.code = keel::String::from("M = reshape(1:100, 10, 10);");
+    ASSERT_TRUE(ch.send(encode_eval_req(1u, ereq).value()).is_ok());
+    auto emsg = waitForResponse(ch, 1u, IdeMsgType::EvalResp);
+    EXPECT_TRUE(decode_eval_resp(emsg.reply.bytes()).value().ok);
+
+    VarTileRequest treq;
+    treq.root_name = keel::String::from("M");
+    treq.row0 = 1u;
+    treq.col0 = 2u;
+    treq.rows = 1u;
+    treq.cols = 1u;
+    ASSERT_TRUE(ch.send(encode_var_tile_req(2u, treq).value()).is_ok());
+    auto tmsg = waitForResponse(ch, 2u, IdeMsgType::VarTileResp);
+    auto tr = decode_var_tile_resp(tmsg.reply.bytes());
+    ASSERT_TRUE(tr.is_ok());
+    EXPECT_DOUBLE_EQ(readTileElem<keel::f64>(tr.value(), 0u, 0u), 22.0);
+
+    ASSERT_TRUE(ch.send(keel::to_underlying(IdeMsgType::ShutdownReq), 3u).is_ok());
+    (void)waitForResponse(ch, 3u, IdeMsgType::PongResp);
+
+    auto exit_res = child.wait_for_ms(5000ULL);
+    ASSERT_TRUE(exit_res.is_ok());
+    EXPECT_EQ(exit_res.value(), 0);
+}
+
+TEST(IdeSessionTest, DebugBreakpointsStepCallStackAndSyntaxCheck)
+{
+    auto pair_res = keel::ipc::IpcChannel::create_pair({.magic = kIdeMagic});
+    ASSERT_TRUE(pair_res.is_ok());
+    keel::ipc::IpcChannel client = keel::move(pair_res.value().first);
+    keel::ipc::IpcChannel server = keel::move(pair_res.value().second);
+
+    IdeSession session;
+    auto thr = keel::Thread::spawn([&]() {
+        (void)session.runBlocking(server);
+    }, "ide-dbg-srv");
+    ASSERT_TRUE(thr.is_ok());
+
+    keel::u32 req_id = 1u;
+
+    // 1. Live syntax diagnostics check (broken vs valid)
+    {
+        ASSERT_TRUE(client.send(encode_check_syntax_req(req_id, "x = [1 2;\n").value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::CheckSyntaxResp);
+        auto sr = decode_check_syntax_resp(msg.reply.bytes());
+        ASSERT_TRUE(sr.is_ok());
+        EXPECT_FALSE(sr.value().diagnostics.empty());
+
+        ASSERT_TRUE(client.send(encode_check_syntax_req(req_id, "x = [1, 2; 3, 4];\n").value()).is_ok());
+        auto msg2 = waitForResponse(client, req_id++, IdeMsgType::CheckSyntaxResp);
+        auto sr2 = decode_check_syntax_resp(msg2.reply.bytes());
+        ASSERT_TRUE(sr2.is_ok());
+        EXPECT_TRUE(sr2.value().diagnostics.empty());
+    }
+
+    // 2. Start debugging with breakpoint, StepInto local function, watch & frame switch, Continue
+    const char* script =
+        "a = 10;\n"
+        "b = helper(a);\n"
+        "c = b + 5;\n"
+        "function r = helper(v)\n"
+        "  k = v * 2;\n"
+        "  r = k + 1;\n"
+        "end\n";
+    {
+        DebugStartRequest dreq;
+        dreq.code = keel::String::from(script);
+        dreq.breakpoints.push_back(2u);
+        dreq.watches.push_back(keel::String::from("a * 10"));
+        ASSERT_TRUE(client.send(encode_debug_start_req(req_id, dreq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::DebugStateResp);
+        auto dr = decode_debug_state_resp(msg.reply.bytes());
+        ASSERT_TRUE(dr.is_ok());
+        EXPECT_TRUE(dr.value().paused);
+        EXPECT_EQ(dr.value().line, 2u);
+        ASSERT_TRUE(msg.workspace.has_value());
+        EXPECT_NE(findVar(*msg.workspace, "a"), nullptr);
+        ASSERT_EQ(dr.value().watches.size(), 1u);
+        EXPECT_NE(dr.value().watches[0u].value.as_ref().find("100"), keel::kInvalidIndex);
+    }
+
+    // StepInto line 2 -> enters helper at line 5
+    {
+        DebugStepRequest sreq;
+        sreq.action = WireDebugAction::StepInto;
+        sreq.breakpoints.push_back(2u);
+        sreq.watches.push_back(keel::String::from("v"));
+        ASSERT_TRUE(client.send(encode_debug_step_req(req_id, sreq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::DebugStateResp);
+        auto dr = decode_debug_state_resp(msg.reply.bytes());
+        ASSERT_TRUE(dr.is_ok());
+        EXPECT_TRUE(dr.value().paused);
+        EXPECT_EQ(dr.value().line, 5u);
+        EXPECT_EQ(dr.value().function_name, "helper");
+        EXPECT_GE(dr.value().frames.size(), 2u);
+
+        // Select caller frame (depth 1) -> sees 'a'
+        ASSERT_TRUE(client.send(encode_debug_select_frame_req(req_id, 1u).value()).is_ok());
+        auto fmsg = waitForResponse(client, req_id++, IdeMsgType::DebugStateResp);
+        auto fdr = decode_debug_state_resp(fmsg.reply.bytes());
+        ASSERT_TRUE(fdr.is_ok());
+        EXPECT_EQ(fdr.value().selected_depth, 1u);
+        ASSERT_TRUE(fmsg.workspace.has_value());
+        EXPECT_NE(findVar(*fmsg.workspace, "a"), nullptr);
+    }
+
+    // StepOver line 5 -> line 6 (k = 20 is in debug workspace), then inspect k tile
+    {
+        DebugStepRequest sreq;
+        sreq.action = WireDebugAction::StepOver;
+        ASSERT_TRUE(client.send(encode_debug_step_req(req_id, sreq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::DebugStateResp);
+        auto dr = decode_debug_state_resp(msg.reply.bytes());
+        ASSERT_TRUE(dr.is_ok());
+        EXPECT_TRUE(dr.value().paused);
+        EXPECT_EQ(dr.value().line, 6u);
+
+        VarTileRequest treq;
+        treq.root_name = keel::String::from("k");
+        ASSERT_TRUE(client.send(encode_var_tile_req(req_id, treq).value()).is_ok());
+        auto tmsg = waitForResponse(client, req_id++, IdeMsgType::VarTileResp);
+        auto tr = decode_var_tile_resp(tmsg.reply.bytes());
+        ASSERT_TRUE(tr.is_ok());
+        EXPECT_DOUBLE_EQ(readTileElem<keel::f64>(tr.value(), 0u, 0u), 20.0);
+    }
+
+    // Continue -> completes script, c == 26 in base workspace
+    {
+        DebugStepRequest sreq;
+        sreq.action = WireDebugAction::Continue;
+        ASSERT_TRUE(client.send(encode_debug_step_req(req_id, sreq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::DebugStateResp);
+        auto dr = decode_debug_state_resp(msg.reply.bytes());
+        ASSERT_TRUE(dr.is_ok());
+        EXPECT_FALSE(dr.value().paused);
+        ASSERT_TRUE(msg.workspace.has_value());
+        const auto* vc = findVar(*msg.workspace, "c");
+        ASSERT_NE(vc, nullptr);
+        EXPECT_EQ(vc->preview, "26");
+    }
+
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::ShutdownReq), req_id).is_ok());
+    (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
+    thr.value().join();
+}
+
+TEST(IdeSessionTest, MultiClientEndpointAndBroadcast)
+{
+    auto pair_res = keel::ipc::IpcChannel::create_pair({.magic = kIdeMagic});
+    ASSERT_TRUE(pair_res.is_ok());
+    keel::ipc::IpcChannel primary = keel::move(pair_res.value().first);
+    keel::ipc::IpcChannel server = keel::move(pair_res.value().second);
+
+    IdeSession session;
+    auto thr = keel::Thread::spawn([&]() {
+        (void)session.runBlocking(server);
+    }, "ide-multi-srv");
+    ASSERT_TRUE(thr.is_ok());
+
+    keel::u32 p_req = 1u;
+
+    // 1. Primary requests multi-client secondary IPC endpoint (idempotent)
+    ASSERT_TRUE(primary.send(keel::to_underlying(IdeMsgType::OpenClientEndpointReq), p_req).is_ok());
+    auto ep_msg = waitForResponse(primary, p_req++, IdeMsgType::ClientEndpointResp);
+    auto ep_resp = decode_client_endpoint_resp(ep_msg.reply.bytes());
+    ASSERT_TRUE(ep_resp.is_ok());
+    ASSERT_TRUE(ep_resp.value().ok) << ep_resp.value().error_msg.c_str();
+    ASSERT_FALSE(ep_resp.value().endpoint.empty());
+    const keel::String endpoint = ep_resp.value().endpoint.clone();
+
+    ASSERT_TRUE(primary.send(keel::to_underlying(IdeMsgType::OpenClientEndpointReq), p_req).is_ok());
+    auto ep_msg2 = waitForResponse(primary, p_req++, IdeMsgType::ClientEndpointResp);
+    auto ep_resp2 = decode_client_endpoint_resp(ep_msg2.reply.bytes());
+    ASSERT_TRUE(ep_resp2.is_ok());
+    EXPECT_EQ(ep_resp2.value().endpoint, endpoint);
+
+    // 2. Connect two external inspector clients directly to numkit engine
+    keel::ipc::ChannelOptions copts{};
+    copts.magic = kIdeMagic;
+    copts.connect_timeout_ms = 5000u;
+    auto c1_res = keel::ipc::IpcChannel::connect(endpoint.as_ref(), copts);
+    ASSERT_TRUE(c1_res.is_ok());
+    keel::ipc::IpcChannel insp1 = keel::move(c1_res.value());
+
+    auto c2_res = keel::ipc::IpcChannel::connect(endpoint.as_ref(), copts);
+    ASSERT_TRUE(c2_res.is_ok());
+    keel::ipc::IpcChannel insp2 = keel::move(c2_res.value());
+
+    // Ensure both clients are registered by completing a Ping handshake
+    ASSERT_TRUE(insp1.send(keel::to_underlying(IdeMsgType::PingReq), 1u).is_ok());
+    (void)waitForResponse(insp1, 1u, IdeMsgType::PongResp);
+    ASSERT_TRUE(insp2.send(keel::to_underlying(IdeMsgType::PingReq), 1u).is_ok());
+    (void)waitForResponse(insp2, 1u, IdeMsgType::PongResp);
+
+    // 3. Primary evaluates matrix -> both external clients automatically receive WorkspaceSnapResp broadcast
+    {
+        EvalRequest ereq;
+        ereq.code = keel::String::from("A = [10, 20; 30, 40];");
+        ASSERT_TRUE(primary.send(encode_eval_req(p_req, ereq).value()).is_ok());
+        auto emsg = waitForResponse(primary, p_req++, IdeMsgType::EvalResp);
+        ASSERT_TRUE(decode_eval_resp(emsg.reply.bytes()).value().ok);
+
+        auto rx1 = insp1.recv_timeout(5000ULL);
+        ASSERT_TRUE(rx1.is_ok());
+        EXPECT_EQ(static_cast<IdeMsgType>(rx1.value().msg_type), IdeMsgType::WorkspaceSnapResp);
+        auto ws1 = decode_workspace_snap(rx1.value().bytes());
+        ASSERT_TRUE(ws1.is_ok());
+        EXPECT_NE(findVar(ws1.value(), "A"), nullptr);
+
+        auto rx2 = insp2.recv_timeout(5000ULL);
+        ASSERT_TRUE(rx2.is_ok());
+        EXPECT_EQ(static_cast<IdeMsgType>(rx2.value().msg_type), IdeMsgType::WorkspaceSnapResp);
+        auto ws2 = decode_workspace_snap(rx2.value().bytes());
+        ASSERT_TRUE(ws2.is_ok());
+        EXPECT_NE(findVar(ws2.value(), "A"), nullptr);
+    }
+
+    // 4. Inspector #1 reads tile and mutates A(1,1) = 999 -> Primary & Inspector #2 receive broadcast
+    {
+        VarTileRequest treq;
+        treq.root_name = keel::String::from("A");
+        ASSERT_TRUE(insp1.send(encode_var_tile_req(2u, treq).value()).is_ok());
+        auto tmsg = waitForResponse(insp1, 2u, IdeMsgType::VarTileResp);
+        auto tr = decode_var_tile_resp(tmsg.reply.bytes());
+        ASSERT_TRUE(tr.is_ok());
+        EXPECT_DOUBLE_EQ(readTileElem<keel::f64>(tr.value(), 0u, 0u), 10.0);
+
+        MutateVarRequest mreq;
+        mreq.kind = MutateKind::SetCellExpr;
+        mreq.root_name = keel::String::from("A");
+        mreq.row = 0u;
+        mreq.col = 0u;
+        mreq.new_name = keel::String::from("999");
+        ASSERT_TRUE(insp1.send(encode_mutate_var_req(3u, mreq).value()).is_ok());
+        auto mmsg = waitForResponse(insp1, 3u, IdeMsgType::MutateVarResp);
+        ASSERT_TRUE(decode_mutate_var_resp(mmsg.reply.bytes()).value().ok);
+
+        // Primary receives broadcast snapshot with updated A
+        auto prx = primary.recv_timeout(5000ULL);
+        ASSERT_TRUE(prx.is_ok());
+        EXPECT_EQ(static_cast<IdeMsgType>(prx.value().msg_type), IdeMsgType::WorkspaceSnapResp);
+        auto pws = decode_workspace_snap(prx.value().bytes());
+        ASSERT_TRUE(pws.is_ok());
+        const auto* va_p = findVar(pws.value(), "A");
+        ASSERT_NE(va_p, nullptr);
+        EXPECT_DOUBLE_EQ(va_p->stats.max_val, 999.0);
+
+        // Inspector #2 also receives broadcast snapshot with updated A
+        auto rx2 = insp2.recv_timeout(5000ULL);
+        ASSERT_TRUE(rx2.is_ok());
+        EXPECT_EQ(static_cast<IdeMsgType>(rx2.value().msg_type), IdeMsgType::WorkspaceSnapResp);
+        auto ws2 = decode_workspace_snap(rx2.value().bytes());
+        ASSERT_TRUE(ws2.is_ok());
+        const auto* va_2 = findVar(ws2.value(), "A");
+        ASSERT_NE(va_2, nullptr);
+        EXPECT_DOUBLE_EQ(va_2->stats.max_val, 999.0);
+    }
+
+    // 5. Secondary client sending ShutdownReq or disconnecting MUST NOT terminate the engine
+    ASSERT_TRUE(insp1.send(keel::to_underlying(IdeMsgType::ShutdownReq), 4u).is_ok());
+    (void)waitForResponse(insp1, 4u, IdeMsgType::PongResp);
+    insp1.close();
+
+    // Primary and Inspector #2 continue working normally
+    ASSERT_TRUE(insp2.send(keel::to_underlying(IdeMsgType::GetWorkspaceReq), 2u).is_ok());
+    auto ws_msg2 = waitForResponse(insp2, 2u, IdeMsgType::WorkspaceSnapResp);
+    auto ws_dec2 = decode_workspace_snap(ws_msg2.reply.bytes());
+    ASSERT_TRUE(ws_dec2.is_ok());
+    EXPECT_NE(findVar(ws_dec2.value(), "A"), nullptr);
+
+    // 6. Primary ShutdownReq cleanly stops the engine and closes remaining peers
+    ASSERT_TRUE(primary.send(keel::to_underlying(IdeMsgType::ShutdownReq), p_req).is_ok());
+    (void)waitForResponse(primary, p_req++, IdeMsgType::PongResp);
+    thr.value().join();
+
+    // Inspector #2 observes EOF promptly after engine shutdown
+    auto eof_rx = insp2.recv_timeout(2000ULL);
+    EXPECT_TRUE(eof_rx.is_err());
+}
+
+TEST(IdeSessionTest, FigureLodHitTestInteractAndExport)
+{
+    auto pair_res = keel::ipc::IpcChannel::create_pair({.magic = kIdeMagic});
+    ASSERT_TRUE(pair_res.is_ok());
+    keel::ipc::IpcChannel client = keel::move(pair_res.value().first);
+    keel::ipc::IpcChannel server = keel::move(pair_res.value().second);
+
+    IdeSession session;
+    auto thr = keel::Thread::spawn([&]() {
+        (void)session.runBlocking(server);
+    }, "ide-fig-srv");
+    ASSERT_TRUE(thr.is_ok());
+
+    keel::u32 req_id = 1u;
+
+    // 1. Plot a 5,000,000-point signal with two 1-sample needle spikes; verify FigureListResp push + M4 LOD spike preservation
+    {
+        EvalRequest ereq;
+        ereq.code = keel::String::from(
+            "N = 5000000; "
+            "x_big = (1:N)'; "
+            "y_big = sin(x_big * 0.0001); "
+            "y_big(2500123) = 999.5; "
+            "y_big(3100456) = -777.25; "
+            "figure('Name', 'Signal Lab'); "
+            "plot(x_big, y_big, 'DisplayName', 'ch1'); "
+            "legend('show');"
+        );
+        ASSERT_TRUE(client.send(encode_eval_req(req_id, ereq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::EvalResp, 20000ULL);
+        auto er = decode_eval_resp(msg.reply.bytes());
+        ASSERT_TRUE(er.is_ok());
+        ASSERT_TRUE(er.value().ok) << er.value().error_msg.c_str();
+        ASSERT_TRUE(msg.figure_list.has_value());
+        ASSERT_EQ(msg.figure_list->figures.size(), 1u);
+        EXPECT_EQ(msg.figure_list->figures[0u].display_title, "Figure 1: Signal Lab");
+    }
+
+    keel::i32 fig_id = -1;
+    keel::i32 ax_id = -1;
+    keel::i32 series_id = -1;
+
+    // 2. Query full overview (800 px wide) -> M4 decimated <= 8200 vertices, exact needle spikes preserved!
+    {
+        FigureViewRequest vreq;
+        vreq.viewport_w_px = 1000u;
+        vreq.viewport_h_px = 600u;
+        ASSERT_TRUE(client.send(encode_figure_view_req(req_id, vreq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::FigureViewResp, 10000ULL);
+        auto vr = decode_figure_view_resp(msg.reply.bytes());
+        ASSERT_TRUE(vr.is_ok());
+        ASSERT_TRUE(vr.value().ok) << vr.value().error_msg.c_str();
+        fig_id = vr.value().fig_node_id;
+        ASSERT_EQ(vr.value().axes.size(), 1u);
+        const WireAxesData& ax = vr.value().axes[0u];
+        ax_id = ax.node_id;
+        EXPECT_TRUE(ax.legend_visible);
+        ASSERT_EQ(ax.legend_entries.size(), 1u);
+        EXPECT_EQ(ax.legend_entries[0u].label, "ch1");
+        ASSERT_EQ(ax.series.size(), 1u);
+
+        const WireSeriesData& s = ax.series[0u];
+        series_id = s.node_id;
+        EXPECT_EQ(s.raw_point_count, 5000000u);
+        EXPECT_TRUE(s.decimated);
+        EXPECT_LE(s.x.size(), 8500u);
+        EXPECT_GT(s.x.size(), 1000u);
+
+        keel::f64 y_min = 1e30;
+        keel::f64 y_max = -1e30;
+        for (keel::usize i = 0u; i < s.y.size(); ++i) {
+            if (keel::is_finite(s.y[i])) {
+                y_min = keel::min(y_min, s.y[i]);
+                y_max = keel::max(y_max, s.y[i]);
+            }
+        }
+        EXPECT_DOUBLE_EQ(y_max, 999.5);
+        EXPECT_DOUBLE_EQ(y_min, -777.25);
+    }
+
+    // 3. Query zoomed-in window [2500100, 2500150] -> binary search returns exact undecimated slice!
+    {
+        FigureViewRequest vreq;
+        vreq.fig_node_id = fig_id;
+        WireAxesViewOverride ov;
+        ov.axes_node_id = ax_id;
+        ov.plot_width_px = 800u;
+        ov.plot_height_px = 500u;
+        ov.has_xlim = true;
+        ov.x_lo = 2500100.0;
+        ov.x_hi = 2500150.0;
+        vreq.overrides.push_back(ov);
+
+        ASSERT_TRUE(client.send(encode_figure_view_req(req_id, vreq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::FigureViewResp);
+        auto vr = decode_figure_view_resp(msg.reply.bytes());
+        ASSERT_TRUE(vr.is_ok());
+        const WireSeriesData& s = vr.value().axes[0u].series[0u];
+        EXPECT_FALSE(s.decimated);
+        EXPECT_LE(s.x.size(), 56u);
+        EXPECT_GE(s.x.size(), 50u);
+    }
+
+    // 4. Exact Hit-Test on 5,000,000-point curve finds sample #2500122 (MATLAB 1-based 2500123)
+    {
+        FigureHitTestRequest hreq;
+        hreq.fig_node_id = fig_id;
+        hreq.axes_node_id = ax_id;
+        hreq.query_x = 2500123.2;
+        hreq.query_y = 995.0;
+        hreq.x_lo = 1.0;
+        hreq.x_hi = 5000000.0;
+        hreq.y_lo = -800.0;
+        hreq.y_hi = 1000.0;
+        ASSERT_TRUE(client.send(encode_figure_hit_test_req(req_id, hreq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::FigureHitTestResp);
+        auto hr = decode_figure_hit_test_resp(msg.reply.bytes());
+        ASSERT_TRUE(hr.is_ok());
+        EXPECT_TRUE(hr.value().found);
+        EXPECT_EQ(hr.value().point_index, 2500122u);
+        EXPECT_DOUBLE_EQ(hr.value().exact_x, 2500123.0);
+        EXPECT_DOUBLE_EQ(hr.value().exact_y, 999.5);
+    }
+
+    // 5. Interactive SetLimits, ToggleSeriesVisible, ResetView, and Export (SVG + PNG)
+    {
+        FigureInteractRequest ireq;
+        ireq.kind = FigureInteractKind::SetLimits;
+        ireq.fig_node_id = fig_id;
+        ireq.axes_node_id = ax_id;
+        ireq.has_xlim = true;
+        ireq.x_lo = 100.0;
+        ireq.x_hi = 500.0;
+        ASSERT_TRUE(client.send(encode_figure_interact_req(req_id, ireq).value()).is_ok());
+        auto imsg = waitForResponse(client, req_id++, IdeMsgType::FigureInteractResp);
+        ASSERT_TRUE(decode_figure_interact_resp(imsg.reply.bytes()).value().ok);
+
+        FigureInteractRequest treq;
+        treq.kind = FigureInteractKind::ToggleSeriesVisible;
+        treq.fig_node_id = fig_id;
+        treq.axes_node_id = ax_id;
+        treq.target_node_id = series_id;
+        ASSERT_TRUE(client.send(encode_figure_interact_req(req_id, treq).value()).is_ok());
+        (void)waitForResponse(client, req_id++, IdeMsgType::FigureInteractResp);
+
+        // Toggle back visible and reset view
+        ASSERT_TRUE(client.send(encode_figure_interact_req(req_id, treq).value()).is_ok());
+        (void)waitForResponse(client, req_id++, IdeMsgType::FigureInteractResp);
+
+        FigureInteractRequest rreq;
+        rreq.kind = FigureInteractKind::ResetView;
+        rreq.fig_node_id = fig_id;
+        rreq.axes_node_id = ax_id;
+        ASSERT_TRUE(client.send(encode_figure_interact_req(req_id, rreq).value()).is_ok());
+        (void)waitForResponse(client, req_id++, IdeMsgType::FigureInteractResp);
+
+        // Plot a crisp small curve and export to PNG and SVG bytes
+        EvalRequest ereq2;
+        ereq2.code = keel::String::from("figure(2); plot(1:20, (1:20).^2); title('Quad');");
+        ASSERT_TRUE(client.send(encode_eval_req(req_id, ereq2).value()).is_ok());
+        auto em2 = waitForResponse(client, req_id++, IdeMsgType::EvalResp);
+        ASSERT_TRUE(em2.figure_list.has_value());
+        ASSERT_EQ(em2.figure_list->figures.size(), 2u);
+        const keel::i32 fig2_id = em2.figure_list->current_figure_id;
+
+        FigureExportRequest xsvg;
+        xsvg.fig_node_id = fig2_id;
+        xsvg.format = FigureExportFormat::Svg;
+        xsvg.width_px = 640u;
+        xsvg.height_px = 480u;
+        xsvg.return_bytes = true;
+        ASSERT_TRUE(client.send(encode_figure_export_req(req_id, xsvg).value()).is_ok());
+        auto smsg = waitForResponse(client, req_id++, IdeMsgType::FigureExportResp);
+        auto sr = decode_figure_export_resp(smsg.reply.bytes());
+        ASSERT_TRUE(sr.is_ok());
+        EXPECT_TRUE(sr.value().ok);
+        EXPECT_GT(sr.value().bytes.size(), 100u);
+
+        FigureExportRequest xpng;
+        xpng.fig_node_id = fig2_id;
+        xpng.format = FigureExportFormat::Png;
+        xpng.width_px = 320u;
+        xpng.height_px = 240u;
+        xpng.return_bytes = true;
+        ASSERT_TRUE(client.send(encode_figure_export_req(req_id, xpng).value()).is_ok());
+        auto pmsg = waitForResponse(client, req_id++, IdeMsgType::FigureExportResp);
+        auto pr = decode_figure_export_resp(pmsg.reply.bytes());
+        ASSERT_TRUE(pr.is_ok());
+        ASSERT_TRUE(pr.value().ok);
+        ASSERT_GT(pr.value().bytes.size(), 8u);
+        EXPECT_EQ(pr.value().bytes[0u], 0x89u);
+        EXPECT_EQ(pr.value().bytes[1u], 'P');
+        EXPECT_EQ(pr.value().bytes[2u], 'N');
+        EXPECT_EQ(pr.value().bytes[3u], 'G');
+    }
+
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::ShutdownReq), req_id).is_ok());
+    (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
+    thr.value().join();
+}
+
+TEST(IdeSessionTest, EvalErrorPropagatesCrossFileStackTrace)
+{
+    auto tmp_res = keel::fs_create_temp_dir("nk_ide_err_stack_");
+    ASSERT_TRUE(tmp_res.is_ok());
+    const keel::String tmp_dir = tmp_res.value().clone();
+    const keel::String callee_path = keel::path_join(tmp_dir.as_ref(), "ide_callee_err.m");
+    const keel::String caller_path = keel::path_join(tmp_dir.as_ref(), "ide_caller_script.m");
+
+    const char* callee_src =
+        "function z = ide_callee_err(a)\n"
+        "t = a * 2;\n"
+        "z = ide_nonexistent_builtin_xyz(t);\n"
+        "end\n";
+    const char* caller_src =
+        "x = 5;\n"
+        "y = x + 1;\n"
+        "w = ide_callee_err(y);\n";
+
+    ASSERT_TRUE(keel::fs_write_text(callee_path.as_ref(), callee_src).is_ok());
+    ASSERT_TRUE(keel::fs_write_text(caller_path.as_ref(), caller_src).is_ok());
+
+    keel::ipc::ChannelOptions opts{};
+    opts.magic = kIdeMagic;
+    auto pair = keel::ipc::IpcChannel::create_pair(opts);
+    ASSERT_TRUE(pair.is_ok());
+    keel::ipc::IpcChannel client = keel::move(pair.value().first);
+    keel::ipc::IpcChannel server_ch = keel::move(pair.value().second);
+
+    IdeSession session;
+    auto thr = keel::Thread::spawn([&]() { (void)session.runBlocking(server_ch); });
+    ASSERT_TRUE(thr.is_ok());
+
+    keel::u32 req_id = 1u;
+    EvalRequest ereq;
+    ereq.code = keel::String::from(caller_src);
+    ereq.script_dir = tmp_dir.clone();
+    ereq.script_file = caller_path.clone();
+    ASSERT_TRUE(client.send(encode_eval_req(req_id, ereq).value()).is_ok());
+    auto em = waitForResponse(client, req_id++, IdeMsgType::EvalResp);
+    auto er = decode_eval_resp(em.reply.bytes());
+    ASSERT_TRUE(er.is_ok());
+    const EvalResponse& resp = er.value();
+    EXPECT_FALSE(resp.ok);
+    EXPECT_EQ(resp.error_id, "numkit:UndefinedFunction");
+    EXPECT_EQ(resp.error_line, 3);
+    EXPECT_EQ(keel::path_normalize(resp.error_file.as_ref()), keel::path_normalize(callee_path.as_ref()));
+    ASSERT_GE(resp.error_stack.size(), 2u);
+    EXPECT_EQ(resp.error_stack[0u].function_name, "ide_callee_err");
+    EXPECT_EQ(resp.error_stack[0u].line, 3u);
+    EXPECT_EQ(keel::path_normalize(resp.error_stack[0u].file.as_ref()), keel::path_normalize(callee_path.as_ref()));
+    EXPECT_EQ(resp.error_stack[1u].function_name, "<script>");
+    EXPECT_EQ(resp.error_stack[1u].line, 3u);
+    EXPECT_EQ(keel::path_normalize(resp.error_stack[1u].file.as_ref()), keel::path_normalize(caller_path.as_ref()));
+
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::ShutdownReq), req_id).is_ok());
+    (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
+    thr.value().join();
+    (void)keel::fs_remove_all(tmp_dir.as_ref());
+}

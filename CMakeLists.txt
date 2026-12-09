@@ -119,3 +119,27 @@ if(MSVC)
 else()
     target_compile_options(numkit_ide_worker PRIVATE -Wall -Wextra -fPIC)
 endif()
+
+option(NUMKIT_IDE_WORKER_BUILD_TESTS "Build numkit_ide_worker C++ unit tests" ON)
+if(NUMKIT_IDE_WORKER_BUILD_TESTS AND NUMKIT_BUILD_TESTS)
+    enable_testing()
+    if(NOT TARGET GTest::gtest_main)
+        set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+        set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
+        set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+        FetchContent_Declare(
+            googletest
+            GIT_REPOSITORY https://github.com/google/googletest.git
+            GIT_TAG v1.14.0
+            GIT_SHALLOW TRUE
+        )
+        FetchContent_MakeAvailable(googletest)
+    endif()
+
+    add_executable(numkit_ide_worker_test tests/ide_session_test.cpp)
+    target_link_libraries(numkit_ide_worker_test PRIVATE numkit_ide_worker numkit_graphics numkit GTest::gtest_main)
+    if(MSVC)
+        target_compile_options(numkit_ide_worker_test PRIVATE /W4 /MP /bigobj)
+    endif()
+    add_test(NAME numkit_ide_worker_test COMMAND numkit_ide_worker_test)
+endif()
