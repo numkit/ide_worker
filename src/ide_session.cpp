@@ -1615,7 +1615,10 @@ void IdeSession::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcChannel& 
         wf.file = r.errorStack[i].file.clone();
         wf.function_name = r.errorStack[i].name.clone();
         wf.line = (r.errorStack[i].line > 0) ? keel::as<keel::u32>(r.errorStack[i].line) : 0u;
-        wf.col = (i == 0u && r.errorCol > 0) ? keel::as<keel::u32>(r.errorCol) : 0u;
+        const keel::i32 raw_col = (r.errorStack[i].col > 0)
+            ? r.errorStack[i].col
+            : ((i == 0u) ? r.errorCol : 0);
+        wf.col = (raw_col > 0) ? keel::as<keel::u32>(raw_col) : 0u;
         resp.error_stack.push_back(keel::move(wf));
     }
 
