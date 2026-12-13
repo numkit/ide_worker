@@ -247,7 +247,31 @@ constexpr keel::usize kMaxInspectCellArrayCells = 10000u;
         }
     };
 
+    const keel::usize avail_after_base = total - 1u - base_off;
+    const bool rows_fit = (row_stride == 0u) || ((rows - 1u) <= avail_after_base / row_stride);
+    const keel::usize max_row_off = rows_fit ? ((rows - 1u) * row_stride) : avail_after_base;
+    const bool all_in_bounds = rows_fit &&
+        (col_stride == 0u || ((cols - 1u) <= (avail_after_base - max_row_off) / col_stride));
+
     auto visit_indices = [&](auto&& fn) {
+        if (all_in_bounds) {
+            if (row_stride == 1u) {
+                for (keel::usize c = 0u; c < cols; ++c) {
+                    const keel::usize col_off = base_off + c * col_stride;
+                    for (keel::usize r = 0u; r < rows; ++r) {
+                        fn(col_off + r);
+                    }
+                }
+            } else {
+                for (keel::usize c = 0u; c < cols; ++c) {
+                    const keel::usize col_off = base_off + c * col_stride;
+                    for (keel::usize r = 0u; r < rows; ++r) {
+                        fn(col_off + r * row_stride);
+                    }
+                }
+            }
+            return;
+        }
         for (keel::usize c = 0u; c < cols; ++c) {
             const keel::usize col_off = base_off + c * col_stride;
             for (keel::usize r = 0u; r < rows; ++r) {
