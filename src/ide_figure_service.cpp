@@ -1067,7 +1067,7 @@ void projectStandardAxes(
     };
 
     if (dst.polar) {
-        (void)readLim(ax_id, "RLim", dst.r_lo, dst.r_hi);
+        keel::discard(readLim(ax_id, "RLim", dst.r_lo, dst.r_hi));
         dst.auto_r_lo = dst.r_lo;
         dst.auto_r_hi = dst.r_hi;
         if (eqNoCase(propStr(scene, ax_id, "RTickMode", mr).as_ref(), "manual")) {
@@ -1103,7 +1103,7 @@ void projectStandardAxes(
 
         if (ax->yAxisRightId != gfx::kInvalidNodeId && scene.findNode(ax->yAxisRightId)) {
             dst.yy_enabled = true;
-            (void)readLim(ax->yAxisRightId, "Limits", dst.y2_lo, dst.y2_hi);
+            keel::discard(readLim(ax->yAxisRightId, "Limits", dst.y2_lo, dst.y2_hi));
             dst.y2_log = eqNoCase(propStr(scene, ax->yAxisRightId, "Scale", mr).as_ref(), "log");
             dst.has_y_right_color = extractWireRgb(scene.getProperty(ax->yAxisRightId, "Color", mr), dst.y_right_color);
             if (ax->yAxisId != gfx::kInvalidNodeId && scene.findNode(ax->yAxisId)) {
@@ -1155,14 +1155,14 @@ void projectStandardAxes(
             }
         }
 
-        (void)readLim(ax_id, "XLim", dst.x_lo, dst.x_hi);
+        keel::discard(readLim(ax_id, "XLim", dst.x_lo, dst.x_hi));
         if (dst.yy_enabled && ax->yAxisId != gfx::kInvalidNodeId && scene.findNode(ax->yAxisId)) {
-            (void)readLim(ax->yAxisId, "Limits", dst.y_lo, dst.y_hi);
+            keel::discard(readLim(ax->yAxisId, "Limits", dst.y_lo, dst.y_hi));
         } else {
-            (void)readLim(ax_id, "YLim", dst.y_lo, dst.y_hi);
+            keel::discard(readLim(ax_id, "YLim", dst.y_lo, dst.y_hi));
         }
-        (void)readLim(ax_id, "ZLim", dst.z_lo, dst.z_hi);
-        (void)readLim(ax_id, "CLim", dst.c_lo, dst.c_hi);
+        keel::discard(readLim(ax_id, "ZLim", dst.z_lo, dst.z_hi));
+        keel::discard(readLim(ax_id, "CLim", dst.c_lo, dst.c_hi));
 
         dst.auto_x_lo = ax->boundsAnyX ? ax->boundsXMin : dst.x_lo;
         dst.auto_x_hi = (ax->boundsAnyX && ax->boundsXMax > ax->boundsXMin) ? ax->boundsXMax : dst.x_hi;
@@ -1233,7 +1233,7 @@ void projectStandardAxes(
             dst.is_3d = !(keel::abs(dst.view_az) < 1e-6 && keel::abs(dst.view_el - 90.0) < 1e-6);
         }
     }
-    (void)plot_h_px;
+    keel::unused(plot_h_px);
 
     // ColorBar metadata
     if (ax->colorBarId != gfx::kInvalidNodeId && scene.findNode(ax->colorBarId)) {
@@ -1989,7 +1989,7 @@ FigureViewResponse buildFigureViewResponse(
         }
     }
     if (scene.hasProperty(fig_id, "Color")) {
-        (void)extractWireRgb(scene.getProperty(fig_id, "Color", mr), resp.bg_color);
+        keel::discard(extractWireRgb(scene.getProperty(fig_id, "Color", mr), resp.bg_color));
     }
     const bool num_title = !scene.hasProperty(fig_id, "NumberTitle") ||
                            !eqNoCase(propStr(scene, fig_id, "NumberTitle", mr).as_ref(), "off");
@@ -2053,7 +2053,7 @@ FigureViewResponse buildFigureViewResponse(
             const keel::f64 afs = scene.fontSizeInPoints(cid, mr);
             if (keel::is_finite(afs) && afs > 0.0) an.font_size = keel::as<keel::f32>(afs);
             if (scene.hasProperty(cid, "EdgeColor")) {
-                (void)extractWireRgb(scene.getProperty(cid, "EdgeColor", mr), an.color);
+                keel::discard(extractWireRgb(scene.getProperty(cid, "EdgeColor", mr), an.color));
             }
             if (scene.hasProperty(cid, "BackgroundColor")) {
                 an.has_face_color = extractWireRgb(scene.getProperty(cid, "BackgroundColor", mr), an.face_color);
@@ -2398,7 +2398,7 @@ FigureInteractResponse handleFigureInteract(
                 const bool cur = !eqNoCase(propStr(scene, ax->legendId, "Visible", mr).as_ref(), "off");
                 scene.setProperty(ax->legendId, "Visible", Value::fromString(cur ? "off" : "on", mr), mr);
             } else {
-                (void)scene.createOrUpdateLegend(req.axes_node_id, {});
+                keel::discard(scene.createOrUpdateLegend(req.axes_node_id, {}));
             }
             break;
         }
@@ -2412,7 +2412,7 @@ FigureInteractResponse handleFigureInteract(
                 const bool cur = !eqNoCase(propStr(scene, ax->colorBarId, "Visible", mr).as_ref(), "off");
                 scene.setProperty(ax->colorBarId, "Visible", Value::fromString(cur ? "off" : "on", mr), mr);
             } else {
-                (void)scene.createOrUpdateColorBar(req.axes_node_id);
+                keel::discard(scene.createOrUpdateColorBar(req.axes_node_id));
             }
             break;
         }

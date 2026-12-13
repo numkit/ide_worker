@@ -189,22 +189,25 @@ constexpr keel::usize kMaxInspectCellArrayCells = 10000u;
     return out;
 }
 
-[[nodiscard]] VarStatsData computeVarStatsRange(
+[[nodiscard]] VarStatsData computeVarStatsStrided(
     const Value& val,
-    keel::usize start,
-    keel::usize count,
+    keel::usize base_off,
+    keel::usize rows,
+    keel::usize row_stride,
+    keel::usize cols,
+    keel::usize col_stride,
     bool inline_mode
 ) {
     VarStatsData out{};
     const keel::usize total = val.numel();
-    if (total == 0u || start >= total) return out;
-    const keel::usize end = (count > total - start) ? total : (start + count);
-    const keel::usize slice_len = end - start;
+    if (total == 0u || base_off >= total || rows == 0u || cols == 0u) return out;
+    const keel::usize slice_len = rows * cols;
     if (slice_len == 0u) return out;
     if (inline_mode && slice_len > kInlineStatsMaxNumel) return out;
 
     const ValueType vt = val.type();
-    if (!(isFloatType(vt) || isIntegerType(vt) || vt == ValueType::LOGICAL || vt == ValueType::COMPLEX)) {
+    if (!(isFloatType(vt) || isIntegerType(vt) || vt == ValueType::LOGICAL ||
+          vt == ValueType::COMPLEX || vt == ValueType::COMPLEX_SINGLE)) {
         return out;
     }
 
@@ -244,31 +247,42 @@ constexpr keel::usize kMaxInspectCellArrayCells = 10000u;
         }
     };
 
+    auto visit_indices = [&](auto&& fn) {
+        for (keel::usize c = 0u; c < cols; ++c) {
+            const keel::usize col_off = base_off + c * col_stride;
+            for (keel::usize r = 0u; r < rows; ++r) {
+                const keel::usize idx = col_off + r * row_stride;
+                if (idx < total) {
+                    fn(idx);
+                }
+            }
+        }
+    };
+
     if (vt == ValueType::DOUBLE) {
         const keel::f64* p = val.doubleData();
         if (p) {
-            for (keel::usize i = start; i < end; ++i) push_val(p[i]);
+            visit_indices([&](keel::usize idx) { push_val(p[idx]); });
         }
     } else if (vt == ValueType::LOGICAL) {
         const keel::u8* p = val.logicalData();
         if (p) {
-            for (keel::usize i = start; i < end; ++i) push_val(p[i] ? 1.0 : 0.0);
+            visit_indices([&](keel::usize idx) { push_val(p[idx] ? 1.0 : 0.0); });
         }
     } else if (vt == ValueType::COMPLEX) {
         const keel::c64* p = val.complexData();
         if (p) {
-            for (keel::usize i = start; i < end; ++i) push_val(keel::abs(p[i]));
+            visit_indices([&](keel::usize idx) { push_val(keel::abs(p[idx])); });
         }
     } else if (vt == ValueType::COMPLEX_SINGLE) {
         const keel::c32* p = val.complexSingleData();
         if (p) {
-            for (keel::usize i = start; i < end; ++i)
-                push_val(keel::as<keel::f64>(keel::abs(p[i])));
+            visit_indices([&](keel::usize idx) { push_val(keel::as<keel::f64>(keel::abs(p[idx]))); });
         }
     } else {
         keel::ArenaTemp scratch = keel::get_scratch();
         const keel::ArrayRef<keel::f64> dv = val.viewDouble(scratch);
-        for (keel::usize i = start; i < end; ++i) push_val(dv[i]);
+        visit_indices([&](keel::usize idx) { push_val(dv[idx]); });
     }
 
     out.has_nan = has_nan;
@@ -304,6 +318,82 @@ constexpr keel::usize kMaxInspectCellArrayCells = 10000u;
     }
 
     return out;
+}
+
+[[nodiscard]] VarStatsData computeVarStatsRange(
+    const Value& val,
+    keel::usize start,
+    keel::usize count,
+    bool inline_mode
+) {
+    const keel::usize total = val.numel();
+    if (total == 0u || start >= total) return VarStatsData{};
+    const keel::usize clamped = (count > total - start) ? (total - start) : count;
+    return computeVarStatsStrided(val, start, clamped, 1u, 1u, clamped, inline_mode);
+}
+
+struct SliceLayout {
+    SliceSpec norm{};
+    keel::usize total_rows = 0u;
+    keel::usize total_cols = 0u;
+    keel::u64 total_slices = 1u;
+    keel::usize base_off = 0u;
+    keel::usize row_stride = 1u;
+    keel::usize col_stride = 1u;
+    keel::u64 linear_page = 0u;
+};
+
+[[nodiscard]] SliceLayout computeSliceLayout(
+    const Dims& d,
+    const SliceSpec& req_slice,
+    keel::u64 fallback_page
+) {
+    SliceLayout lay;
+    keel::SmallArray<keel::u64, 4> dims_u64;
+    for (keel::i32 i = 0; i < d.ndim(); ++i) {
+        dims_u64.push_back(keel::as<keel::u64>(d.dim(i)));
+    }
+    lay.norm = normalize_slice_spec(req_slice, dims_u64.as_ref(), fallback_page);
+    keel::u64 rows_u64 = 0u;
+    keel::u64 cols_u64 = 0u;
+    resolve_slice_shape(lay.norm, dims_u64.as_ref(), rows_u64, cols_u64, lay.total_slices);
+    lay.total_rows = keel::as<keel::usize>(rows_u64);
+    lay.total_cols = keel::as<keel::usize>(cols_u64);
+
+    if (dims_u64.size() >= 2u) {
+        keel::SmallArray<keel::usize, 4> strides;
+        strides.resize(dims_u64.size(), 1u);
+        keel::usize acc = 1u;
+        for (keel::usize i = 0u; i < dims_u64.size(); ++i) {
+            strides[i] = acc;
+            acc *= keel::as<keel::usize>(dims_u64[i]);
+        }
+        lay.row_stride = strides[lay.norm.row_dim];
+        lay.col_stride = strides[lay.norm.col_dim];
+        keel::usize base = 0u;
+        for (keel::usize i = 0u; i < dims_u64.size(); ++i) {
+            if (i == lay.norm.row_dim || i == lay.norm.col_dim) {
+                continue;
+            }
+            base += keel::as<keel::usize>(lay.norm.indices[i]) * strides[i];
+        }
+        lay.base_off = base;
+
+        if (lay.norm.row_dim == 0u && lay.norm.col_dim == 1u) {
+            keel::u64 page_acc = 0u;
+            keel::u64 mul = 1u;
+            for (keel::usize i = 2u; i < dims_u64.size(); ++i) {
+                page_acc += lay.norm.indices[i] * mul;
+                mul *= keel::max<keel::u64>(1u, dims_u64[i]);
+            }
+            lay.linear_page = page_acc;
+        }
+    } else {
+        lay.row_stride = 1u;
+        lay.col_stride = lay.total_rows;
+        lay.base_off = 0u;
+    }
+    return lay;
 }
 
 [[nodiscard]] WorkspaceVarEntry buildVarEntry(
@@ -626,17 +716,30 @@ bool mutateStructAtPath(
     }
 
     const Dims& d = leaf.dims();
-    if (leaf.isCell()) {
-        if (d.ndim() > 2 || req.page > 0u) {
-            keel::format_into(lhs, "{{{},{},{}}}", req.row + 1u, req.col + 1u, req.page + 1u);
+    const bool is_scalar_root = leaf.isScalar() && req.page == 0u && req.row == 0u && req.col == 0u && req.slice.isDefault();
+    if (leaf.isCell() || !is_scalar_root) {
+        const char open_ch = leaf.isCell() ? '{' : '(';
+        const char close_ch = leaf.isCell() ? '}' : ')';
+        if (d.ndim() >= 2 && (d.ndim() > 2 || req.page > 0u || !req.slice.isDefault())) {
+            keel::SmallArray<keel::u64, 4> dims_u64;
+            for (keel::i32 i = 0; i < d.ndim(); ++i) {
+                dims_u64.push_back(keel::as<keel::u64>(d.dim(i)));
+            }
+            SliceSpec norm = normalize_slice_spec(req.slice, dims_u64.as_ref(), req.page);
+            if (norm.indices.size() >= 2u) {
+                norm.indices[norm.row_dim] = req.row;
+                norm.indices[norm.col_dim] = req.col;
+                lhs.push_back(open_ch);
+                for (keel::usize i = 0u; i < norm.indices.size(); ++i) {
+                    if (i > 0u) lhs.push_back(',');
+                    keel::format_into(lhs, "{}", norm.indices[i] + 1u);
+                }
+                lhs.push_back(close_ch);
+            } else {
+                keel::format_into(lhs, "{}{},{}{}", open_ch, req.row + 1u, req.col + 1u, close_ch);
+            }
         } else {
-            keel::format_into(lhs, "{{{},{}}}", req.row + 1u, req.col + 1u);
-        }
-    } else if (!(leaf.isScalar() && req.page == 0u && req.row == 0u && req.col == 0u)) {
-        if (d.ndim() > 2 || req.page > 0u) {
-            keel::format_into(lhs, "({},{},{})", req.row + 1u, req.col + 1u, req.page + 1u);
-        } else {
-            keel::format_into(lhs, "({},{})", req.row + 1u, req.col + 1u);
+            keel::format_into(lhs, "{}{},{}{}", open_ch, req.row + 1u, req.col + 1u, close_ch);
         }
     }
 
@@ -646,7 +749,7 @@ bool mutateStructAtPath(
 void sendError(keel::u32 req_id, keel::i32 code, keel::StringRef msg, keel::ipc::IpcChannel& channel) {
     auto f = encode_error_resp(req_id, code, msg);
     if (f.is_ok()) {
-        (void)channel.send(f.value());
+        keel::discard(channel.send(f.value()));
     }
 }
 
@@ -675,7 +778,7 @@ void handleGetVarShape(
     resp.meta = buildVarEntry(leaf_name, *val, false);
     auto f = encode_var_shape_resp(req.request_id, resp);
     if (f.is_ok()) {
-        (void)channel.send(f.value());
+        keel::discard(channel.send(f.value()));
     }
 }
 
@@ -698,24 +801,26 @@ void handleGetVarStats(
         return;
     }
     const Dims& d = val->dims();
-    const keel::usize rc = d.rows() * d.cols();
-    const keel::usize total = val->numel();
-    const keel::usize pages = (rc > 0u) ? (total / rc) : 1u;
-
-    keel::usize start = 0u;
-    keel::usize count = total;
-    if (dec.value().page >= 0 && pages > 0u) {
-        keel::usize p = keel::as<keel::usize>(dec.value().page);
-        if (p >= pages) p = pages - 1u;
-        start = p * rc;
-        count = rc;
-    }
-
     VarStatsResponse resp;
-    resp.stats = computeVarStatsRange(*val, start, count, false);
+    const bool want_slice = !dec.value().slice.isDefault() || dec.value().page >= 0;
+    if (want_slice) {
+        const keel::u64 fallback_page = (dec.value().page >= 0) ? keel::as<keel::u64>(dec.value().page) : 0u;
+        const SliceLayout lay = computeSliceLayout(d, dec.value().slice, fallback_page);
+        resp.stats = computeVarStatsStrided(
+            *val,
+            lay.base_off,
+            lay.total_rows,
+            lay.row_stride,
+            lay.total_cols,
+            lay.col_stride,
+            false
+        );
+    } else {
+        resp.stats = computeVarStatsRange(*val, 0u, val->numel(), false);
+    }
     auto f = encode_var_stats_resp(req.request_id, resp);
     if (f.is_ok()) {
-        (void)channel.send(f.value());
+        keel::discard(channel.send(f.value()));
     }
 }
 
@@ -740,11 +845,9 @@ void handleGetVarTile(
     }
 
     const Dims& d = val->dims();
-    const keel::usize total_rows = d.rows();
-    const keel::usize total_cols = d.cols();
-    const keel::usize rc = total_rows * total_cols;
-    const keel::usize total_pages = (rc > 0u) ? keel::max<keel::usize>(1u, val->numel() / rc) : 1u;
-    const keel::u64 page = (treq.page < keel::as<keel::u64>(total_pages)) ? treq.page : keel::as<keel::u64>(total_pages - 1u);
+    const SliceLayout lay = computeSliceLayout(d, treq.slice, treq.page);
+    const keel::usize total_rows = lay.total_rows;
+    const keel::usize total_cols = lay.total_cols;
 
     VarTileResponse resp;
     resp.class_name = val->isObject() ? val->objectClassName() : keel::String::from(mtypeName(val->type()));
@@ -754,8 +857,8 @@ void handleGetVarTile(
     }
     resp.total_rows = keel::as<keel::u64>(total_rows);
     resp.total_cols = keel::as<keel::u64>(total_cols);
-    resp.total_pages = keel::as<keel::u64>(total_pages);
-    resp.page = page;
+    resp.total_pages = keel::max<keel::u64>(1u, lay.total_slices);
+    resp.page = lay.linear_page;
     resp.row0 = treq.row0;
     resp.col0 = treq.col0;
 
@@ -763,7 +866,7 @@ void handleGetVarTile(
         treq.row0 >= resp.total_rows || treq.col0 >= resp.total_cols ||
         treq.rows == 0u || treq.cols == 0u) {
         auto f = encode_var_tile_resp(req.request_id, resp);
-        if (f.is_ok()) (void)channel.send(f.value());
+        if (f.is_ok()) keel::discard(channel.send(f.value()));
         return;
     }
 
@@ -776,7 +879,9 @@ void handleGetVarTile(
     resp.tile_rows = keel::as<keel::u32>(tr);
     resp.tile_cols = keel::as<keel::u32>(tc);
 
-    const keel::usize page_off = keel::as<keel::usize>(page) * rc;
+    const keel::usize base_off = lay.base_off;
+    const keel::usize row_stride = lay.row_stride;
+    const keel::usize col_stride = lay.col_stride;
     const keel::usize elem_bytes = wire_dtype_elem_bytes(resp.dtype);
 
     if (elem_bytes > 0u) {
@@ -788,9 +893,9 @@ void handleGetVarTile(
             keel::c64* dst = reinterpret_cast<keel::c64*>(resp.raw_bytes.data());
             if (src) {
                 for (keel::usize c = 0u; c < tc; ++c) {
-                    const keel::usize src_elem_off = page_off + (c0 + c) * total_rows + r0;
+                    const keel::usize col_off = base_off + (c0 + c) * col_stride + r0 * row_stride;
                     for (keel::usize r = 0u; r < tr; ++r) {
-                        const keel::c32 z = src[src_elem_off + r];
+                        const keel::c32 z = src[col_off + r * row_stride];
                         dst[c * tr + r] = keel::c64(keel::as<keel::f64>(z.real()),
                                                     keel::as<keel::f64>(z.imag()));
                     }
@@ -801,13 +906,27 @@ void handleGetVarTile(
         } else if (raw) {
             const keel::u8* src_bytes = static_cast<const keel::u8*>(raw);
             keel::u8* dst_bytes = resp.raw_bytes.data();
-            for (keel::usize c = 0u; c < tc; ++c) {
-                const keel::usize src_elem_off = page_off + (c0 + c) * total_rows + r0;
-                keel::mem_copy(
-                    dst_bytes + (c * tr) * elem_bytes,
-                    src_bytes + src_elem_off * elem_bytes,
-                    tr * elem_bytes
-                );
+            if (row_stride == 1u) {
+                for (keel::usize c = 0u; c < tc; ++c) {
+                    const keel::usize src_elem_off = base_off + (c0 + c) * col_stride + r0;
+                    keel::mem_copy(
+                        dst_bytes + (c * tr) * elem_bytes,
+                        src_bytes + src_elem_off * elem_bytes,
+                        tr * elem_bytes
+                    );
+                }
+            } else {
+                for (keel::usize c = 0u; c < tc; ++c) {
+                    const keel::usize col_off = base_off + (c0 + c) * col_stride + r0 * row_stride;
+                    for (keel::usize r = 0u; r < tr; ++r) {
+                        const keel::usize src_elem_off = col_off + r * row_stride;
+                        keel::mem_copy(
+                            dst_bytes + (c * tr + r) * elem_bytes,
+                            src_bytes + src_elem_off * elem_bytes,
+                            elem_bytes
+                        );
+                    }
+                }
             }
         } else {
             keel::mem_zero(resp.raw_bytes.data(), total_bytes);
@@ -815,8 +934,9 @@ void handleGetVarTile(
     } else {
         resp.string_cells.reserve(tr * tc);
         for (keel::usize c = 0u; c < tc; ++c) {
+            const keel::usize col_off = base_off + (c0 + c) * col_stride + r0 * row_stride;
             for (keel::usize r = 0u; r < tr; ++r) {
-                const keel::usize idx = page_off + (c0 + c) * total_rows + (r0 + r);
+                const keel::usize idx = col_off + r * row_stride;
                 if (val->isString()) {
                     resp.string_cells.push_back(val->stringElem(idx));
                 } else if (val->isCell()) {
@@ -832,7 +952,7 @@ void handleGetVarTile(
 
     auto f = encode_var_tile_resp(req.request_id, resp);
     if (f.is_ok()) {
-        (void)channel.send(f.value());
+        keel::discard(channel.send(f.value()));
     }
 }
 
@@ -935,7 +1055,7 @@ void handleInspectPath(
 
     auto f = encode_inspect_path_resp(req.request_id, resp);
     if (f.is_ok()) {
-        (void)channel.send(f.value());
+        keel::discard(channel.send(f.value()));
     }
 }
 
@@ -984,7 +1104,7 @@ void handleComplete(
     resp.matches = keel::move(candidates);
     auto f = encode_complete_resp(req.request_id, resp);
     if (f.is_ok()) {
-        (void)channel.send(f.value());
+        keel::discard(channel.send(f.value()));
     }
 }
 
@@ -1000,7 +1120,7 @@ void handleCheckSyntax(const keel::ipc::Frame& req, keel::ipc::IpcChannel& chann
         Lexer lx(dec.value().code.as_ref());
         auto tokens = lx.tokenize();
         Parser ps(keel::move(tokens));
-        (void)ps.parse();
+        keel::discard(ps.parse());
     } catch (const Error& e) {
         WireDiagnostic d;
         d.line = (e.line() > 0) ? keel::as<keel::u32>(e.line()) : 1u;
@@ -1026,7 +1146,7 @@ void handleCheckSyntax(const keel::ipc::Frame& req, keel::ipc::IpcChannel& chann
 
     auto f = encode_check_syntax_resp(req.request_id, resp);
     if (f.is_ok()) {
-        (void)channel.send(f.value());
+        keel::discard(channel.send(f.value()));
     }
 }
 
@@ -1127,7 +1247,7 @@ void IdeSession::broadcastFrame(const keel::ipc::Frame& frame, keel::ipc::IpcCha
         return;
     }
     if (activeHub_->primary && activeHub_->primary != exclude && activeHub_->primary->is_open()) {
-        (void)activeHub_->primary->send(frame);
+        keel::discard(activeHub_->primary->send(frame));
     }
     keel::Array<keel::Arc<ClientPeer>> targets;
     {
@@ -1142,7 +1262,7 @@ void IdeSession::broadcastFrame(const keel::ipc::Frame& frame, keel::ipc::IpcCha
     for (keel::usize i = 0u; i < targets.size(); ++i) {
         keel::ipc::IpcChannel* ch = &targets[i]->channel;
         if (ch != exclude && ch->is_open()) {
-            (void)ch->send(frame);
+            keel::discard(ch->send(frame));
         }
     }
 }
@@ -1181,7 +1301,7 @@ void IdeSession::pushWorkspaceSnap(
             if (activeHub_) {
                 broadcastFrame(f.value(), nullptr);
             } else {
-                (void)channel.send(f.value());
+                keel::discard(channel.send(f.value()));
             }
         }
         return;
@@ -1189,7 +1309,7 @@ void IdeSession::pushWorkspaceSnap(
 
     auto f = encode_workspace_snap(req_id, snap);
     if (f.is_ok()) {
-        (void)channel.send(f.value());
+        keel::discard(channel.send(f.value()));
     }
     if (broadcast_others && activeHub_) {
         auto bf = encode_workspace_snap(0u, snap);
@@ -1213,7 +1333,7 @@ void IdeSession::pushFigureList(
             if (activeHub_) {
                 broadcastFrame(f.value(), nullptr);
             } else {
-                (void)channel.send(f.value());
+                keel::discard(channel.send(f.value()));
             }
         }
         return;
@@ -1221,7 +1341,7 @@ void IdeSession::pushFigureList(
 
     auto f = encode_figure_list_resp(req_id, list);
     if (f.is_ok()) {
-        (void)channel.send(f.value());
+        keel::discard(channel.send(f.value()));
     }
     if (broadcast_others && activeHub_) {
         auto bf = encode_figure_list_resp(0u, list);
@@ -1244,7 +1364,7 @@ void IdeSession::handleOpenClientEndpoint(const keel::ipc::Frame& req, keel::ipc
         resp.ok = false;
         resp.error_msg = keel::String::from("Multi-client IPC hub is only available during runBlocking");
         auto f = encode_client_endpoint_resp(req.request_id, resp);
-        if (f.is_ok()) (void)channel.send(f.value());
+        if (f.is_ok()) keel::discard(channel.send(f.value()));
         return;
     }
 
@@ -1258,7 +1378,7 @@ void IdeSession::handleOpenClientEndpoint(const keel::ipc::Frame& req, keel::ipc
             resp.ok = false;
             resp.error_msg = keel::String::from(keel::error_message(ln_res.error()));
             auto f = encode_client_endpoint_resp(req.request_id, resp);
-            if (f.is_ok()) (void)channel.send(f.value());
+            if (f.is_ok()) keel::discard(channel.send(f.value()));
             return;
         }
         hub->listener = keel::move(ln_res.value());
@@ -1287,16 +1407,16 @@ void IdeSession::handleOpenClientEndpoint(const keel::ipc::Frame& req, keel::ipc
                         keel::ipc::Frame frame = keel::move(rx.value());
                         const IdeMsgType mt = static_cast<IdeMsgType>(frame.msg_type);
                         if (mt == IdeMsgType::PingReq) {
-                            (void)peer_ref->channel.send(keel::to_underlying(IdeMsgType::PongResp), frame.request_id);
+                            keel::discard(peer_ref->channel.send(keel::to_underlying(IdeMsgType::PongResp), frame.request_id));
                             continue;
                         }
                         if (mt == IdeMsgType::ShutdownReq) {
                             // Secondary client disconnect never terminates the engine session.
-                            (void)peer_ref->channel.send(keel::to_underlying(IdeMsgType::PongResp), frame.request_id);
+                            keel::discard(peer_ref->channel.send(keel::to_underlying(IdeMsgType::PongResp), frame.request_id));
                             break;
                         }
                         if (mt == IdeMsgType::CancelReq) {
-                            (void)peer_ref->channel.send(keel::to_underlying(IdeMsgType::PongResp), frame.request_id);
+                            keel::discard(peer_ref->channel.send(keel::to_underlying(IdeMsgType::PongResp), frame.request_id));
                             continue;
                         }
                         keel::LockGuard<keel::Mutex> lock(hub->queue_mutex);
@@ -1329,7 +1449,7 @@ void IdeSession::handleOpenClientEndpoint(const keel::ipc::Frame& req, keel::ipc
             resp.ok = false;
             resp.error_msg = keel::String::from("Failed to spawn multi-client accept thread");
             auto f = encode_client_endpoint_resp(req.request_id, resp);
-            if (f.is_ok()) (void)channel.send(f.value());
+            if (f.is_ok()) keel::discard(channel.send(f.value()));
             return;
         }
     }
@@ -1338,7 +1458,7 @@ void IdeSession::handleOpenClientEndpoint(const keel::ipc::Frame& req, keel::ipc
     resp.endpoint = hub->endpoint.clone();
     auto f = encode_client_endpoint_resp(req.request_id, resp);
     if (f.is_ok()) {
-        (void)channel.send(f.value());
+        keel::discard(channel.send(f.value()));
     }
 }
 
@@ -1355,7 +1475,7 @@ void IdeSession::finishDebugTransition(
         evt.text = dbg_out.clone();
         auto sf = encode_stdout_chunk(evt);
         if (sf.is_ok()) {
-            (void)channel.send(sf.value());
+            keel::discard(channel.send(sf.value()));
         }
     }
 
@@ -1417,7 +1537,7 @@ void IdeSession::finishDebugTransition(
     if (emit_resp) {
         auto rf = encode_debug_state_resp(req_id, resp);
         if (rf.is_ok()) {
-            (void)channel.send(rf.value());
+            keel::discard(channel.send(rf.value()));
         }
     }
 }
@@ -1536,7 +1656,7 @@ void IdeSession::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcChannel& 
         resp.cancelled = true;
         resp.error_msg = keel::String::from("Execution cancelled");
         auto f = encode_eval_resp(req.request_id, resp);
-        if (f.is_ok()) (void)channel.send(f.value());
+        if (f.is_ok()) keel::discard(channel.send(f.value()));
         return;
     }
 
@@ -1550,7 +1670,7 @@ void IdeSession::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcChannel& 
                 evt.text.append("\n");
             }
             auto sf = encode_stdout_chunk(evt);
-            if (sf.is_ok()) (void)channel.send(sf.value());
+            if (sf.is_ok()) keel::discard(channel.send(sf.value()));
         }
         resp.ok = !dbg_out.as_ref().starts_with("Error:");
         if (!resp.ok) {
@@ -1560,7 +1680,7 @@ void IdeSession::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcChannel& 
             finishDebugTransition(0u, ExecStatus::Paused, true, channel);
         }
         auto rf = encode_eval_resp(req.request_id, resp);
-        if (rf.is_ok()) (void)channel.send(rf.value());
+        if (rf.is_ok()) keel::discard(channel.send(rf.value()));
         return;
     }
 
@@ -1578,7 +1698,7 @@ void IdeSession::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcChannel& 
             }
             auto f = encode_stdout_chunk(evt);
             if (f.is_ok()) {
-                (void)channel.send(f.value());
+                keel::discard(channel.send(f.value()));
             }
         }
     );
@@ -1631,12 +1751,12 @@ void IdeSession::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcChannel& 
         cwdr.ok = true;
         cwdr.path = engine_.cwd().clone();
         auto cf = encode_cwd_resp(0u, cwdr);
-        if (cf.is_ok()) (void)channel.send(cf.value());
+        if (cf.is_ok()) keel::discard(channel.send(cf.value()));
     }
 
     auto rf = encode_eval_resp(req.request_id, resp);
     if (rf.is_ok()) {
-        (void)channel.send(rf.value());
+        keel::discard(channel.send(rf.value()));
     }
 }
 
@@ -1644,17 +1764,17 @@ bool IdeSession::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel
     const IdeMsgType mt = static_cast<IdeMsgType>(req.msg_type);
     switch (mt) {
     case IdeMsgType::PingReq: {
-        (void)channel.send(keel::to_underlying(IdeMsgType::PongResp), req.request_id);
+        keel::discard(channel.send(keel::to_underlying(IdeMsgType::PongResp), req.request_id));
         return true;
     }
     case IdeMsgType::CancelReq: {
         engine_.requestCancel();
-        (void)channel.send(keel::to_underlying(IdeMsgType::PongResp), req.request_id);
+        keel::discard(channel.send(keel::to_underlying(IdeMsgType::PongResp), req.request_id));
         return true;
     }
     case IdeMsgType::ShutdownReq: {
         engine_.requestCancel();
-        (void)channel.send(keel::to_underlying(IdeMsgType::PongResp), req.request_id);
+        keel::discard(channel.send(keel::to_underlying(IdeMsgType::PongResp), req.request_id));
         return false;
     }
     case IdeMsgType::EvalReq: {
@@ -1663,7 +1783,7 @@ bool IdeSession::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel
     }
     case IdeMsgType::ResetWorkspaceReq: {
         stopDebugIfActive();
-        (void)engine_.evalSafe("clear all");
+        keel::discard(engine_.evalSafe("clear all"));
         pushWorkspaceSnap(req.request_id, channel, true);
         pushFigureListIfChanged(channel);
         return true;
@@ -1714,7 +1834,7 @@ bool IdeSession::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel
                 Value copy = *src;
                 engine_.setVariable(mreq.new_name.as_ref(), keel::move(copy));
                 if (mreq.kind == MutateKind::RenameVar) {
-                    (void)engine_.removeVariable(mreq.root_name.as_ref());
+                    keel::discard(engine_.removeVariable(mreq.root_name.as_ref()));
                 }
             }
         } else if (mreq.kind == MutateKind::SetCellExpr) {
@@ -1768,7 +1888,7 @@ bool IdeSession::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel
         }
         auto f = encode_mutate_var_resp(req.request_id, resp);
         if (f.is_ok()) {
-            (void)channel.send(f.value());
+            keel::discard(channel.send(f.value()));
         }
         return true;
     }
@@ -1777,7 +1897,7 @@ bool IdeSession::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel
         resp.ok = true;
         resp.path = engine_.cwd().clone();
         auto f = encode_cwd_resp(req.request_id, resp);
-        if (f.is_ok()) (void)channel.send(f.value());
+        if (f.is_ok()) keel::discard(channel.send(f.value()));
         return true;
     }
     case IdeMsgType::SetCwdReq: {
@@ -1799,7 +1919,7 @@ bool IdeSession::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel
             resp.error_msg = keel::String::from("Failed to set working directory");
         }
         auto f = encode_cwd_resp(req.request_id, resp);
-        if (f.is_ok()) (void)channel.send(f.value());
+        if (f.is_ok()) keel::discard(channel.send(f.value()));
         return true;
     }
     case IdeMsgType::CompleteReq: {
@@ -1839,7 +1959,7 @@ bool IdeSession::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel
         const FigureViewResponse resp = buildFigureViewResponse(engine_, dec.value());
         auto f = encode_figure_view_resp(req.request_id, resp);
         if (f.is_ok()) {
-            (void)channel.send(f.value());
+            keel::discard(channel.send(f.value()));
         }
         return true;
     }
@@ -1852,7 +1972,7 @@ bool IdeSession::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel
         const FigureHitTestResponse resp = handleFigureHitTest(engine_, dec.value());
         auto f = encode_figure_hit_test_resp(req.request_id, resp);
         if (f.is_ok()) {
-            (void)channel.send(f.value());
+            keel::discard(channel.send(f.value()));
         }
         return true;
     }
@@ -1866,7 +1986,7 @@ bool IdeSession::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel
         pushFigureListIfChanged(channel);
         auto f = encode_figure_interact_resp(req.request_id, resp);
         if (f.is_ok()) {
-            (void)channel.send(f.value());
+            keel::discard(channel.send(f.value()));
         }
         return true;
     }
@@ -1879,7 +1999,7 @@ bool IdeSession::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel
         const FigureExportResponse resp = handleFigureExport(engine_, dec.value());
         auto f = encode_figure_export_resp(req.request_id, resp);
         if (f.is_ok()) {
-            (void)channel.send(f.value());
+            keel::discard(channel.send(f.value()));
         }
         return true;
     }
@@ -1907,7 +2027,7 @@ keel::i32 IdeSession::runBlocking(keel::ipc::IpcChannel& channel) {
             keel::ipc::Frame frame = keel::move(rx.value());
             const IdeMsgType mt = static_cast<IdeMsgType>(frame.msg_type);
             if (mt == IdeMsgType::PingReq) {
-                (void)channel.send(keel::to_underlying(IdeMsgType::PongResp), frame.request_id);
+                keel::discard(channel.send(keel::to_underlying(IdeMsgType::PongResp), frame.request_id));
                 continue;
             }
             if (mt == IdeMsgType::CancelReq) {
@@ -1921,12 +2041,12 @@ keel::i32 IdeSession::runBlocking(keel::ipc::IpcChannel& channel) {
                         hub.queue[i].cancelled = true;
                     }
                 }
-                (void)channel.send(keel::to_underlying(IdeMsgType::PongResp), frame.request_id);
+                keel::discard(channel.send(keel::to_underlying(IdeMsgType::PongResp), frame.request_id));
                 continue;
             }
             if (mt == IdeMsgType::ShutdownReq) {
                 engine_.requestCancel();
-                (void)channel.send(keel::to_underlying(IdeMsgType::PongResp), frame.request_id);
+                keel::discard(channel.send(keel::to_underlying(IdeMsgType::PongResp), frame.request_id));
                 keel::LockGuard<keel::Mutex> lock(hub.queue_mutex);
                 hub.stopping = true;
                 hub.queue_cv.notify_all();
