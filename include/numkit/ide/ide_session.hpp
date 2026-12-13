@@ -51,7 +51,8 @@ private:
     void pushWorkspaceSnap(
         keel::u32 req_id,
         keel::ipc::IpcChannel& channel,
-        bool broadcast_others = false
+        bool broadcast_others = false,
+        keel::Optional<VarStatsScope> scope_override = keel::kNullOpt
     );
     void pushFigureList(
         keel::u32 req_id,
@@ -67,6 +68,7 @@ private:
     keel::String debugScriptFile_{};
     bool debugOriginPushed_ = false;
     keel::u64 lastSceneGen_ = 0u;
+    VarStatsScope workspaceStatsScope_ = VarStatsScope::Full;
     keel::Atomic<bool> evalRunning_{false};
     MultiClientHub* activeHub_ = nullptr;
 };

@@ -26,6 +26,7 @@ namespace {
 constexpr keel::usize kInlineStatsMaxNumel = 4000000u;
 constexpr keel::usize kSortOrderStatsMaxNumel = 262144u;
 constexpr keel::usize kExplicitSortOrderMaxNumel = 4000000u;
+constexpr keel::usize kInspectChildrenStatsBudget = 16000000u;
 constexpr keel::usize kMaxInspectStructArrayCells = 10000u;
 constexpr keel::usize kMaxInspectCellArrayCells = 10000u;
 
@@ -196,9 +197,11 @@ constexpr keel::usize kMaxInspectCellArrayCells = 10000u;
     keel::usize row_stride,
     keel::usize cols,
     keel::usize col_stride,
-    bool inline_mode
+    bool inline_mode,
+    VarStatsScope scope = VarStatsScope::Full
 ) {
     VarStatsData out{};
+    if (scope == VarStatsScope::None) return out;
     const keel::usize total = val.numel();
     if (total == 0u || base_off >= total || rows == 0u || cols == 0u) return out;
     const keel::usize slice_len = rows * cols;
@@ -211,7 +214,9 @@ constexpr keel::usize kMaxInspectCellArrayCells = 10000u;
         return out;
     }
 
-    const bool collect_order = slice_len <= (inline_mode ? kSortOrderStatsMaxNumel : kExplicitSortOrderMaxNumel);
+    const bool collect_order =
+        (scope == VarStatsScope::Full) &&
+        (slice_len <= (inline_mode ? kSortOrderStatsMaxNumel : kExplicitSortOrderMaxNumel));
     keel::Array<keel::f64> samples;
     if (collect_order) {
         samples.reserve(slice_len);
@@ -348,12 +353,14 @@ constexpr keel::usize kMaxInspectCellArrayCells = 10000u;
     const Value& val,
     keel::usize start,
     keel::usize count,
-    bool inline_mode
+    bool inline_mode,
+    VarStatsScope scope = VarStatsScope::Full
 ) {
+    if (scope == VarStatsScope::None) return VarStatsData{};
     const keel::usize total = val.numel();
     if (total == 0u || start >= total) return VarStatsData{};
     const keel::usize clamped = (count > total - start) ? (total - start) : count;
-    return computeVarStatsStrided(val, start, clamped, 1u, 1u, clamped, inline_mode);
+    return computeVarStatsStrided(val, start, clamped, 1u, 1u, clamped, inline_mode, scope);
 }
 
 struct SliceLayout {
@@ -423,7 +430,7 @@ struct SliceLayout {
 [[nodiscard]] WorkspaceVarEntry buildVarEntry(
     keel::StringRef name,
     const Value& val,
-    bool include_stats
+    VarStatsScope stats_scope
 ) {
     WorkspaceVarEntry e;
     e.name = keel::String::from(name);
@@ -443,8 +450,8 @@ struct SliceLayout {
     for (keel::i32 i = 0; i < d.ndim(); ++i) {
         e.dims.push_back(keel::as<keel::u64>(d.dim(i)));
     }
-    if (include_stats) {
-        e.stats = computeVarStatsRange(val, 0u, val.numel(), true);
+    if (stats_scope != VarStatsScope::None) {
+        e.stats = computeVarStatsRange(val, 0u, val.numel(), true, stats_scope);
     }
     return e;
 }
@@ -799,7 +806,7 @@ void handleGetVarShape(
     const keel::StringRef leaf_name = dec.value().path.empty()
         ? dec.value().root_name.as_ref()
         : dec.value().path.back().field_name.as_ref();
-    resp.meta = buildVarEntry(leaf_name, *val, false);
+    resp.meta = buildVarEntry(leaf_name, *val, VarStatsScope::None);
     auto f = encode_var_shape_resp(req.request_id, resp);
     if (f.is_ok()) {
         keel::discard(channel.send(f.value()));
@@ -827,7 +834,9 @@ void handleGetVarStats(
     const Dims& d = val->dims();
     VarStatsResponse resp;
     const bool want_slice = !dec.value().slice.isDefault() || dec.value().page >= 0;
-    if (want_slice) {
+    if (dec.value().scope == VarStatsScope::None) {
+        resp.stats = VarStatsData{};
+    } else if (want_slice) {
         const keel::u64 fallback_page = (dec.value().page >= 0) ? keel::as<keel::u64>(dec.value().page) : 0u;
         const SliceLayout lay = computeSliceLayout(d, dec.value().slice, fallback_page);
         resp.stats = computeVarStatsStrided(
@@ -837,10 +846,11 @@ void handleGetVarStats(
             lay.row_stride,
             lay.total_cols,
             lay.col_stride,
-            false
+            false,
+            dec.value().scope
         );
     } else {
-        resp.stats = computeVarStatsRange(*val, 0u, val->numel(), false);
+        resp.stats = computeVarStatsRange(*val, 0u, val->numel(), false, dec.value().scope);
     }
     auto f = encode_var_stats_resp(req.request_id, resp);
     if (f.is_ok()) {
@@ -1004,7 +1014,7 @@ void handleInspectPath(
     const keel::StringRef self_name = ireq.path.empty()
         ? ireq.root_name.as_ref()
         : ireq.path.back().field_name.as_ref();
-    resp.self_meta = buildVarEntry(self_name, *val, false);
+    resp.self_meta = buildVarEntry(self_name, *val, VarStatsScope::None);
 
     const Dims& d = val->dims();
     if (val->isStruct()) {
@@ -1019,9 +1029,23 @@ void handleInspectPath(
             resp.node_kind = InspectNodeKind::StructScalar;
             const auto& fmap = val->structFields();
             resp.children.reserve(order.size());
+            const bool allow_struct_stats =
+                (ireq.stats_target != InspectStatsTarget::None) &&
+                (ireq.stats_scope != VarStatsScope::None);
+            keel::usize stats_budget = kInspectChildrenStatsBudget;
             for (keel::usize f = 0u; f < order.size(); ++f) {
                 if (const Value* fv = fmap.get(order[f].as_ref())) {
-                    resp.children.push_back(buildVarEntry(order[f].as_ref(), *fv, true));
+                    const keel::usize n = fv->numel();
+                    const bool want_stats =
+                        allow_struct_stats && (n > 0u && n <= kInlineStatsMaxNumel && n <= stats_budget);
+                    if (want_stats) {
+                        stats_budget -= n;
+                    }
+                    resp.children.push_back(buildVarEntry(
+                        order[f].as_ref(),
+                        *fv,
+                        want_stats ? ireq.stats_scope : VarStatsScope::None
+                    ));
                 } else {
                     WorkspaceVarEntry empty_entry;
                     empty_entry.name = order[f].clone();
@@ -1040,7 +1064,7 @@ void handleInspectPath(
                 const auto& fmap = is_arr ? val->structArrayElem(e) : val->structFields();
                 for (keel::usize f = 0u; f < n_fields; ++f) {
                     if (const Value* fv = fmap.get(order[f].as_ref())) {
-                        resp.children.push_back(buildVarEntry(order[f].as_ref(), *fv, false));
+                        resp.children.push_back(buildVarEntry(order[f].as_ref(), *fv, VarStatsScope::None));
                     } else {
                         WorkspaceVarEntry empty_entry;
                         empty_entry.name = order[f].clone();
@@ -1067,11 +1091,26 @@ void handleInspectPath(
         const keel::usize emit = keel::min(avail, kMaxInspectCellArrayCells);
         resp.truncated = emit < avail;
         resp.children.reserve(emit);
+        const bool allow_cell_stats =
+            (ireq.stats_target == InspectStatsTarget::StructAndCell) &&
+            (ireq.stats_scope != VarStatsScope::None);
+        keel::usize stats_budget = kInspectChildrenStatsBudget;
         for (keel::usize i = 0u; i < emit; ++i) {
             const keel::usize r = (rows > 0u) ? (i % rows) : 0u;
             const keel::usize c = (rows > 0u) ? (i / rows) : 0u;
             const keel::String lbl = keel::format("{{{},{}}}", r + 1u, c + 1u);
-            resp.children.push_back(buildVarEntry(lbl.as_ref(), val->cellAt(page_off + i), false));
+            const Value& elem = val->cellAt(page_off + i);
+            const keel::usize n = elem.numel();
+            const bool want_stats =
+                allow_cell_stats && (n > 0u && n <= kInlineStatsMaxNumel && n <= stats_budget);
+            if (want_stats) {
+                stats_budget -= n;
+            }
+            resp.children.push_back(buildVarEntry(
+                lbl.as_ref(),
+                elem,
+                want_stats ? ireq.stats_scope : VarStatsScope::None
+            ));
         }
     } else {
         resp.node_kind = InspectNodeKind::MatrixOrScalar;
@@ -1294,8 +1333,10 @@ void IdeSession::broadcastFrame(const keel::ipc::Frame& frame, keel::ipc::IpcCha
 void IdeSession::pushWorkspaceSnap(
     keel::u32 req_id,
     keel::ipc::IpcChannel& channel,
-    bool broadcast_others
+    bool broadcast_others,
+    keel::Optional<VarStatsScope> scope_override
 ) {
+    const VarStatsScope stats_scope = scope_override.value_or(workspaceStatsScope_);
     WorkspaceSnapResponse snap;
     if (debugSession_.isActive()) {
         pausedSnap_ = debugSession_.snapshot();
@@ -1303,7 +1344,7 @@ void IdeSession::pushWorkspaceSnap(
         for (keel::usize i = 0u; i < pausedSnap_.variables.size(); ++i) {
             const DebugSession::Variable& dv = pausedSnap_.variables[i];
             if (dv.value && !dv.value->isDeleted() && !dv.value->isUnset()) {
-                snap.variables.push_back(buildVarEntry(dv.name.as_ref(), *dv.value, true));
+                snap.variables.push_back(buildVarEntry(dv.name.as_ref(), *dv.value, stats_scope));
             }
         }
     } else {
@@ -1313,7 +1354,7 @@ void IdeSession::pushWorkspaceSnap(
         for (keel::usize i = 0u; i < names.size(); ++i) {
             if (const Value* v = engine_.getVariable(names[i].as_ref())) {
                 if (!v->isDeleted() && !v->isUnset()) {
-                    snap.variables.push_back(buildVarEntry(names[i].as_ref(), *v, true));
+                    snap.variables.push_back(buildVarEntry(names[i].as_ref(), *v, stats_scope));
                 }
             }
         }
@@ -1813,7 +1854,25 @@ bool IdeSession::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel
         return true;
     }
     case IdeMsgType::GetWorkspaceReq: {
-        pushWorkspaceSnap(req.request_id, channel);
+        VarStatsScope req_scope = workspaceStatsScope_;
+        if (decode_get_workspace_req(req.bytes(), req_scope)) {
+            bool is_secondary_peer = false;
+            if (activeHub_) {
+                keel::LockGuard<keel::Mutex> lock(activeHub_->clients_mutex);
+                for (keel::usize i = 0u; i < activeHub_->peers.size(); ++i) {
+                    if (&activeHub_->peers[i]->channel == &channel) {
+                        is_secondary_peer = true;
+                        break;
+                    }
+                }
+            }
+            if (!is_secondary_peer) {
+                workspaceStatsScope_ = req_scope;
+            }
+            pushWorkspaceSnap(req.request_id, channel, false, req_scope);
+        } else {
+            pushWorkspaceSnap(req.request_id, channel);
+        }
         return true;
     }
     case IdeMsgType::GetVarShapeReq: {
