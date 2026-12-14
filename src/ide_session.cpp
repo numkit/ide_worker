@@ -16,6 +16,7 @@
 #include <numkit/core/parser.hpp>
 #include <numkit/graphics/library.hpp>
 #include <numkit/value/error.hpp>
+#include <numkit/value/sparse_ops.hpp>
 
 #include <exception>
 
@@ -134,10 +135,46 @@ constexpr keel::usize kMaxInspectCellArrayCells = 10000u;
     return out;
 }
 
+[[nodiscard]] keel::StringRef truncateUtf8Bytes(keel::StringRef s, keel::usize max_bytes) noexcept {
+    if (s.size() <= max_bytes) return s;
+    keel::usize n = max_bytes;
+    while (n > 0u && ((keel::as<keel::u8>(s[n]) & 0xC0u) == 0x80u)) {
+        --n;
+    }
+    return s.substr(0u, n);
+}
+
+[[nodiscard]] keel::String formatFuncHandlePreview(const Value& val) {
+    const keel::StringRef src = val.funcHandleSourceRef();
+    if (!src.empty()) {
+        if (src.size() <= 64u) {
+            return keel::String::from(src);
+        }
+        return keel::format("{}...", truncateUtf8Bytes(src, 61u));
+    }
+    const keel::StringRef fn = val.funcHandleNameRef();
+    if (!fn.empty()) {
+        return keel::format("@{}", fn);
+    }
+    return keel::String::from("@<anonymous>");
+}
+
 [[nodiscard]] keel::String buildValuePreview(const Value& val) {
     const ValueType vt = val.type();
     if (vt == ValueType::EMPTY || (val.isEmpty() && !val.isStruct() && !val.isCell() && !val.isText())) {
         return keel::String::from("[]");
+    }
+    if (val.isSparse()) {
+        const Dims& d = val.dims();
+        const bool is_cplx = (vt == ValueType::COMPLEX || vt == ValueType::COMPLEX_SINGLE);
+        return is_cplx
+            ? keel::format("[{} sparse complex {}] ({} nnz)", formatDimsString(d), mtypeName(vt), val.sparseNnz())
+            : keel::format("[{} sparse {}] ({} nnz)", formatDimsString(d), mtypeName(vt), val.sparseNnz());
+    }
+    if (val.isObject()) {
+        const Dims& d = val.dims();
+        const keel::String cls = val.objectClassName();
+        return keel::format("[{} {}]", formatDimsString(d), cls.empty() ? keel::StringRef("object") : cls.as_ref());
     }
     if (val.isScalar()) {
         if (vt == ValueType::DOUBLE) return formatCompactDouble(val.toScalar());
@@ -147,12 +184,13 @@ constexpr keel::usize kMaxInspectCellArrayCells = 10000u;
         if (isIntegerType(vt)) return formatIntegerAt(val, 0u);
         if (vt == ValueType::CHAR) return keel::format("'{}'", val.toString());
         if (vt == ValueType::STRING) {
+            if (val.stringIsMissing(0u)) return keel::String::from("<missing>");
             const keel::StringRef sr = val.stringElemRef(0u);
             if (sr.size() <= 64u) return keel::format("\"{}\"", sr);
-            return keel::format("\"{}...\"", sr.substr(0u, 61u));
+            return keel::format("\"{}...\"", truncateUtf8Bytes(sr, 61u));
         }
         if (vt == ValueType::FUNC_HANDLE) {
-            return keel::format("@{}", val.funcHandleNameRef());
+            return formatFuncHandlePreview(val);
         }
     }
 
@@ -165,15 +203,19 @@ constexpr keel::usize kMaxInspectCellArrayCells = 10000u;
     }
 
     if (vt == ValueType::FUNC_HANDLE) {
-        return keel::format("@{}", val.funcHandleNameRef());
+        return formatFuncHandlePreview(val);
     }
 
     const Dims& d = val.dims();
-    keel::String out = keel::format("[{} {}]", formatDimsString(d), mtypeName(vt));
+    const bool is_cplx = (vt == ValueType::COMPLEX || vt == ValueType::COMPLEX_SINGLE);
+    keel::String out = is_cplx
+        ? keel::format("[{} complex {}]", formatDimsString(d), mtypeName(vt))
+        : keel::format("[{} {}]", formatDimsString(d), mtypeName(vt));
     const keel::usize n = val.numel();
     if (n > 0u && n <= 10u && (isFloatType(vt) || isIntegerType(vt) || vt == ValueType::LOGICAL)) {
         keel::ArenaTemp scratch = keel::get_scratch();
-        const keel::ArrayRef<keel::f64> dv = isFloatType(vt) ? val.viewDouble(scratch) : keel::ArrayRef<keel::f64>{};
+        const keel::ArrayRef<keel::c64> cv = is_cplx ? val.viewComplex(scratch) : keel::ArrayRef<keel::c64>{};
+        const keel::ArrayRef<keel::f64> dv = (!is_cplx && isFloatType(vt)) ? val.viewDouble(scratch) : keel::ArrayRef<keel::f64>{};
         out.append(" [");
         for (keel::usize i = 0; i < n; ++i) {
             if (i > 0u) out.push_back(' ');
@@ -181,12 +223,220 @@ constexpr keel::usize kMaxInspectCellArrayCells = 10000u;
                 out.append(val.logicalData()[i] ? "1" : "0");
             } else if (isIntegerType(vt)) {
                 out.append(formatIntegerAt(val, i));
+            } else if (is_cplx) {
+                out.append(formatComplexScalar(cv[i]));
             } else {
                 out.append(formatCompactDouble(dv[i]));
             }
         }
         out.push_back(']');
     }
+    return out;
+}
+
+[[nodiscard]] keel::String formatStructElemSummary(
+    const Value& val,
+    keel::usize elem_idx,
+    keel::ArrayRef<keel::String> order
+) {
+    if (!val.isStruct()) {
+        return buildValuePreview(val);
+    }
+    if (order.empty() || elem_idx >= val.numel()) {
+        return keel::String::from("[1x1 struct]");
+    }
+    const auto& fmap = val.isStructArray() ? val.structArrayElem(elem_idx) : val.structFields();
+    constexpr keel::usize kMaxSummaryFields = 3u;
+    constexpr keel::usize kMaxSummaryBytes = 64u;
+    keel::String out;
+    const keel::usize limit = keel::min(order.size(), kMaxSummaryFields);
+    for (keel::usize f = 0u; f < limit; ++f) {
+        const Value* fv = fmap.get(order[f].as_ref());
+        const keel::String pv = fv ? buildValuePreview(*fv) : keel::String::from("[]");
+        const keel::String part = keel::format("{}={}", order[f], pv);
+        if (f > 0u) {
+            if (out.size() + 2u + part.size() > kMaxSummaryBytes) {
+                out.append(", ...");
+                return out;
+            }
+            out.append(", ");
+        }
+        out.append(part);
+    }
+    if (order.size() > kMaxSummaryFields) {
+        out.append(", ...");
+    }
+    if (out.size() > kMaxSummaryBytes) {
+        return keel::format("{}...", truncateUtf8Bytes(out.as_ref(), kMaxSummaryBytes - 3u));
+    }
+    return out;
+}
+
+[[nodiscard]] VarStatsData computeSparseVarStats(
+    const Value& val,
+    keel::usize slice_len,
+    bool inline_mode,
+    VarStatsScope scope
+) {
+    VarStatsData out{};
+    if (scope == VarStatsScope::None || slice_len == 0u) return out;
+    const SparseData* sp = SparseValueAccess::constData(val);
+    if (!sp) return out;
+
+    const keel::usize nnz_stored = sp->isLogical
+        ? sp->l.nnz()
+        : (sp->isComplex ? sp->c.nnz() : sp->d.nnz());
+    if (inline_mode && nnz_stored > kInlineStatsMaxNumel) return out;
+
+    const bool collect_order =
+        (scope == VarStatsScope::Full) &&
+        (nnz_stored <= (inline_mode ? kSortOrderStatsMaxNumel : kExplicitSortOrderMaxNumel));
+    keel::Array<keel::f64> samples;
+    if (collect_order) {
+        samples.reserve(nnz_stored);
+    }
+
+    keel::f64 mn = 0.0;
+    keel::f64 mx = 0.0;
+    keel::f64 mean = 0.0;
+    keel::f64 m2 = 0.0;
+    keel::u64 nz_finite = 0u;
+    bool has_nan = false;
+
+    auto push_nz = [&](keel::f64 x) {
+        if (keel::is_nan(x)) {
+            has_nan = true;
+            return;
+        }
+        if (!keel::is_finite(x)) return;
+        if (nz_finite == 0u) {
+            mn = x;
+            mx = x;
+            mean = x;
+        } else {
+            if (x < mn) mn = x;
+            if (x > mx) mx = x;
+            const keel::f64 delta = x - mean;
+            mean += delta / keel::as<keel::f64>(nz_finite + 1u);
+            m2 += delta * (x - mean);
+        }
+        ++nz_finite;
+        if (collect_order) {
+            samples.push_back(x);
+        }
+    };
+
+    if (sp->isLogical) {
+        for (keel::usize i = 0u; i < sp->l.values.size(); ++i) {
+            push_nz(sp->l.values[i] ? 1.0 : 0.0);
+        }
+    } else if (sp->isComplex) {
+        for (keel::usize i = 0u; i < sp->c.values.size(); ++i) {
+            push_nz(keel::abs(sp->c.values[i]));
+        }
+    } else {
+        for (keel::usize i = 0u; i < sp->d.values.size(); ++i) {
+            push_nz(sp->d.values[i]);
+        }
+    }
+
+    const keel::u64 implicit_zeros = (slice_len > nnz_stored)
+        ? keel::as<keel::u64>(slice_len - nnz_stored)
+        : 0u;
+
+    keel::u64 finite_n = nz_finite;
+    if (implicit_zeros > 0u) {
+        if (nz_finite == 0u) {
+            mn = 0.0;
+            mx = 0.0;
+            mean = 0.0;
+            m2 = 0.0;
+            finite_n = implicit_zeros;
+        } else {
+            if (0.0 < mn) mn = 0.0;
+            if (0.0 > mx) mx = 0.0;
+            // Exact Chan's parallel variance combination with `implicit_zeros` copies of 0.0.
+            const keel::u64 total_n = nz_finite + implicit_zeros;
+            const keel::f64 n_a = keel::as<keel::f64>(nz_finite);
+            const keel::f64 n_b = keel::as<keel::f64>(implicit_zeros);
+            const keel::f64 n_ab = keel::as<keel::f64>(total_n);
+            const keel::f64 delta = -mean;
+            m2 += delta * delta * (n_a * n_b / n_ab);
+            mean *= (n_a / n_ab);
+            finite_n = total_n;
+        }
+    }
+
+    out.has_nan = has_nan;
+    out.finite_count = finite_n;
+    if (finite_n == 0u) return out;
+
+    out.has_basic = true;
+    out.min_val = mn;
+    out.max_val = mx;
+    out.mean_val = mean;
+    out.var_val = (finite_n >= 2u) ? (m2 / keel::as<keel::f64>(finite_n - 1u)) : 0.0;
+    out.std_val = keel::sqrt(out.var_val);
+
+    if (collect_order) {
+        keel::sort(samples.begin(), samples.end());
+        keel::usize first_nonneg = 0u;
+        while (first_nonneg < samples.size() && samples[first_nonneg] < 0.0) {
+            ++first_nonneg;
+        }
+        const keel::u64 neg_u64 = keel::as<keel::u64>(first_nonneg);
+        auto atVirtual = [&](keel::u64 k) noexcept -> keel::f64 {
+            if (k < neg_u64) return samples[keel::as<keel::usize>(k)];
+            if (k < neg_u64 + implicit_zeros) return 0.0;
+            return samples[keel::as<keel::usize>(k - implicit_zeros)];
+        };
+
+        out.median_val = (finite_n % 2u != 0u)
+            ? atVirtual(finite_n / 2u)
+            : 0.5 * (atVirtual(finite_n / 2u - 1u) + atVirtual(finite_n / 2u));
+
+        keel::f64 best_val = atVirtual(0u);
+        keel::u64 best_cnt = 0u;
+        keel::usize idx = 0u;
+        while (idx < first_nonneg) {
+            const keel::f64 v = samples[idx];
+            keel::u64 cnt = 1u;
+            ++idx;
+            while (idx < first_nonneg && samples[idx] == v) {
+                ++cnt;
+                ++idx;
+            }
+            if (cnt > best_cnt) {
+                best_cnt = cnt;
+                best_val = v;
+            }
+        }
+        keel::u64 zero_cnt = implicit_zeros;
+        while (idx < samples.size() && samples[idx] == 0.0) {
+            ++zero_cnt;
+            ++idx;
+        }
+        if (zero_cnt > best_cnt) {
+            best_cnt = zero_cnt;
+            best_val = 0.0;
+        }
+        while (idx < samples.size()) {
+            const keel::f64 v = samples[idx];
+            keel::u64 cnt = 1u;
+            ++idx;
+            while (idx < samples.size() && samples[idx] == v) {
+                ++cnt;
+                ++idx;
+            }
+            if (cnt > best_cnt) {
+                best_cnt = cnt;
+                best_val = v;
+            }
+        }
+        out.mode_val = best_val;
+        out.has_order = true;
+    }
+
     return out;
 }
 
@@ -206,6 +456,9 @@ constexpr keel::usize kMaxInspectCellArrayCells = 10000u;
     if (total == 0u || base_off >= total || rows == 0u || cols == 0u) return out;
     const keel::usize slice_len = rows * cols;
     if (slice_len == 0u) return out;
+    if (val.isSparse()) {
+        return computeSparseVarStats(val, slice_len, inline_mode, scope);
+    }
     if (inline_mode && slice_len > kInlineStatsMaxNumel) return out;
 
     const ValueType vt = val.type();
@@ -919,10 +1172,57 @@ void handleGetVarTile(
     const keel::usize elem_bytes = wire_dtype_elem_bytes(resp.dtype);
 
     if (elem_bytes > 0u) {
-        const void* raw = val->rawData();
         const keel::usize total_bytes = tr * tc * elem_bytes;
         resp.raw_bytes.resize(total_bytes);
-        if (val->type() == ValueType::COMPLEX_SINGLE) {
+        if (val->isSparse()) {
+            keel::mem_zero(resp.raw_bytes.data(), total_bytes);
+            if (const SparseData* sp = SparseValueAccess::constData(*val)) {
+                const bool transposed = (lay.norm.row_dim == 1u && lay.norm.col_dim == 0u);
+                auto scatterCsc = [&](const auto& mat, auto&& writeElem) {
+                    const keel::usize col_begin = transposed ? r0 : c0;
+                    const keel::usize col_count = transposed ? tr : tc;
+                    const keel::usize row_begin = transposed ? c0 : r0;
+                    const keel::usize row_end = row_begin + (transposed ? tc : tr);
+                    const keel::usize col_limit = keel::min(mat.cols, col_begin + col_count);
+                    if (mat.col_ptr.size() < mat.cols + 1u) return;
+                    for (keel::usize mc = col_begin; mc < col_limit; ++mc) {
+                        const keel::usize p0 = keel::as<keel::usize>(mat.col_ptr[mc]);
+                        const keel::usize p1 = keel::min(keel::as<keel::usize>(mat.col_ptr[mc + 1u]), mat.row_idx.size());
+                        // Binary search first stored row >= row_begin inside strictly ascending CSC column
+                        keel::usize lo = p0;
+                        keel::usize hi = p1;
+                        while (lo < hi) {
+                            const keel::usize mid = lo + (hi - lo) / 2u;
+                            if (keel::as<keel::usize>(mat.row_idx[mid]) < row_begin) {
+                                lo = mid + 1u;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        for (keel::usize p = lo; p < p1 && p < mat.values.size(); ++p) {
+                            const keel::usize mr = keel::as<keel::usize>(mat.row_idx[p]);
+                            if (mr >= row_end) break;
+                            const keel::usize local_r = transposed ? (mc - r0) : (mr - r0);
+                            const keel::usize local_c = transposed ? (mr - c0) : (mc - c0);
+                            writeElem(local_c * tr + local_r, mat.values[p]);
+                        }
+                    }
+                };
+                if (sp->isLogical && resp.dtype == WireDType::Logical) {
+                    keel::u8* dst = resp.raw_bytes.data();
+                    scatterCsc(sp->l, [&](keel::usize out_idx, keel::u8 v) { dst[out_idx] = v ? 1u : 0u; });
+                } else if (sp->isComplex && resp.dtype == WireDType::Complex64) {
+                    keel::c64* dst = reinterpret_cast<keel::c64*>(resp.raw_bytes.data());
+                    scatterCsc(sp->c, [&](keel::usize out_idx, keel::c64 v) { dst[out_idx] = v; });
+                } else if (sp->isSingle && resp.dtype == WireDType::Float32) {
+                    keel::f32* dst = reinterpret_cast<keel::f32*>(resp.raw_bytes.data());
+                    scatterCsc(sp->d, [&](keel::usize out_idx, keel::f64 v) { dst[out_idx] = keel::as<keel::f32>(v); });
+                } else if (resp.dtype == WireDType::Float64) {
+                    keel::f64* dst = reinterpret_cast<keel::f64*>(resp.raw_bytes.data());
+                    scatterCsc(sp->d, [&](keel::usize out_idx, keel::f64 v) { dst[out_idx] = v; });
+                }
+            }
+        } else if (val->type() == ValueType::COMPLEX_SINGLE) {
             const keel::c32* src = val->complexSingleData();
             keel::c64* dst = reinterpret_cast<keel::c64*>(resp.raw_bytes.data());
             if (src) {
@@ -937,7 +1237,7 @@ void handleGetVarTile(
             } else {
                 keel::mem_zero(resp.raw_bytes.data(), total_bytes);
             }
-        } else if (raw) {
+        } else if (const void* raw = val->rawData()) {
             const keel::u8* src_bytes = static_cast<const keel::u8*>(raw);
             keel::u8* dst_bytes = resp.raw_bytes.data();
             if (row_stride == 1u) {
@@ -966,17 +1266,22 @@ void handleGetVarTile(
             keel::mem_zero(resp.raw_bytes.data(), total_bytes);
         }
     } else {
+        const keel::Array<keel::String> struct_fields = val->isStruct()
+            ? val->fieldNamesInOrder()
+            : keel::Array<keel::String>{};
         resp.string_cells.reserve(tr * tc);
         for (keel::usize c = 0u; c < tc; ++c) {
             const keel::usize col_off = base_off + (c0 + c) * col_stride + r0 * row_stride;
             for (keel::usize r = 0u; r < tr; ++r) {
                 const keel::usize idx = col_off + r * row_stride;
                 if (val->isString()) {
-                    resp.string_cells.push_back(val->stringElem(idx));
+                    resp.string_cells.push_back(
+                        val->stringIsMissing(idx) ? keel::String::from("<missing>") : val->stringElem(idx)
+                    );
                 } else if (val->isCell()) {
                     resp.string_cells.push_back(buildValuePreview(val->cellAt(idx)));
                 } else if (val->isStruct()) {
-                    resp.string_cells.push_back(buildValuePreview(val->elemAt(idx)));
+                    resp.string_cells.push_back(formatStructElemSummary(*val, idx, struct_fields.as_ref()));
                 } else {
                     resp.string_cells.push_back(buildValuePreview(*val));
                 }
@@ -1338,13 +1643,26 @@ void IdeSession::pushWorkspaceSnap(
 ) {
     const VarStatsScope stats_scope = scope_override.value_or(workspaceStatsScope_);
     WorkspaceSnapResponse snap;
+    auto safeBuildVarEntry = [](keel::StringRef name, const Value& val, VarStatsScope scope) -> WorkspaceVarEntry {
+        try {
+            return buildVarEntry(name, val, scope);
+        } catch (...) {
+            WorkspaceVarEntry fallback;
+            fallback.name = keel::String::from(name);
+            fallback.class_name = keel::String::from("unknown");
+            fallback.preview = keel::String::from("<unavailable>");
+            fallback.can_drill = false;
+            return fallback;
+        }
+    };
+
     if (debugSession_.isActive()) {
         pausedSnap_ = debugSession_.snapshot();
         snap.variables.reserve(pausedSnap_.variables.size());
         for (keel::usize i = 0u; i < pausedSnap_.variables.size(); ++i) {
             const DebugSession::Variable& dv = pausedSnap_.variables[i];
             if (dv.value && !dv.value->isDeleted() && !dv.value->isUnset()) {
-                snap.variables.push_back(buildVarEntry(dv.name.as_ref(), *dv.value, stats_scope));
+                snap.variables.push_back(safeBuildVarEntry(dv.name.as_ref(), *dv.value, stats_scope));
             }
         }
     } else {
@@ -1354,7 +1672,7 @@ void IdeSession::pushWorkspaceSnap(
         for (keel::usize i = 0u; i < names.size(); ++i) {
             if (const Value* v = engine_.getVariable(names[i].as_ref())) {
                 if (!v->isDeleted() && !v->isUnset()) {
-                    snap.variables.push_back(buildVarEntry(names[i].as_ref(), *v, stats_scope));
+                    snap.variables.push_back(safeBuildVarEntry(names[i].as_ref(), *v, stats_scope));
                 }
             }
         }
@@ -1807,16 +2125,20 @@ void IdeSession::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcChannel& 
         resp.error_stack.push_back(keel::move(wf));
     }
 
-    if (ereq.emit_workspace_snap) {
-        pushWorkspaceSnap(0u, channel);
-    }
-    pushFigureListIfChanged(channel);
-    if (engine_.cwd() != prev_cwd) {
-        CwdResponse cwdr;
-        cwdr.ok = true;
-        cwdr.path = engine_.cwd().clone();
-        auto cf = encode_cwd_resp(0u, cwdr);
-        if (cf.is_ok()) keel::discard(channel.send(cf.value()));
+    try {
+        if (ereq.emit_workspace_snap) {
+            pushWorkspaceSnap(0u, channel);
+        }
+        pushFigureListIfChanged(channel);
+        if (engine_.cwd() != prev_cwd) {
+            CwdResponse cwdr;
+            cwdr.ok = true;
+            cwdr.path = engine_.cwd().clone();
+            auto cf = encode_cwd_resp(0u, cwdr);
+            if (cf.is_ok()) keel::discard(channel.send(cf.value()));
+        }
+    } catch (...) {
+        // Never allow post-eval notification failure to skip EvalResp and wedge the IDE client.
     }
 
     auto rf = encode_eval_resp(req.request_id, resp);
@@ -2142,6 +2464,48 @@ keel::i32 IdeSession::runBlocking(keel::ipc::IpcChannel& channel) {
         }
     }, "numkit-ide-rx");
 
+    // RAII guard declared AFTER `reader_res` so destruction ALWAYS closes IPC channels before
+    // `reader_res` (`keel::Thread::~Thread()`) attempts `join()`, making unwind deadlocks impossible.
+    struct SessionShutdownGuard {
+        IdeSession* self;
+        MultiClientHub* hub;
+        keel::ipc::IpcChannel* channel;
+        keel::Result<keel::Thread>* reader_res;
+
+        ~SessionShutdownGuard() noexcept {
+            {
+                keel::LockGuard<keel::Mutex> lock(hub->queue_mutex);
+                hub->stopping = true;
+                hub->queue_cv.notify_all();
+            }
+            if (hub->listener.is_open()) {
+                hub->listener.close();
+            }
+            if (hub->accept_started) {
+                hub->accept_thread.join();
+                hub->accept_started = false;
+            }
+            keel::Array<keel::Arc<ClientPeer>> remaining_peers;
+            {
+                keel::LockGuard<keel::Mutex> lock(hub->clients_mutex);
+                remaining_peers = keel::move(hub->peers);
+            }
+            for (keel::usize i = 0u; i < remaining_peers.size(); ++i) {
+                remaining_peers[i]->channel.close();
+                if (remaining_peers[i]->thread_started) {
+                    remaining_peers[i]->rx_thread.join();
+                    remaining_peers[i]->thread_started = false;
+                }
+            }
+            remaining_peers.clear();
+            if (reader_res->is_ok()) {
+                channel->close();
+                reader_res->value().join();
+            }
+            self->activeHub_ = nullptr;
+        }
+    } shutdown_guard{this, &hub, &channel, &reader_res};
+
     for (;;) {
         hub.reapDonePeers();
         MultiClientHub::QueuedRequest item;
@@ -2160,48 +2524,49 @@ keel::i32 IdeSession::runBlocking(keel::ipc::IpcChannel& channel) {
             continue;
         }
 
-        if (static_cast<IdeMsgType>(item.frame.msg_type) == IdeMsgType::EvalReq) {
-            handleEval(item.frame, target_ch, item.cancelled);
-        } else {
-            const bool keep_running = processFrame(item.frame, target_ch);
-            if (!keep_running && item.peer == nullptr) {
-                break;
+        const IdeMsgType msg_type = static_cast<IdeMsgType>(item.frame.msg_type);
+        try {
+            if (msg_type == IdeMsgType::EvalReq) {
+                handleEval(item.frame, target_ch, item.cancelled);
+            } else {
+                const bool keep_running = processFrame(item.frame, target_ch);
+                if (!keep_running && item.peer == nullptr) {
+                    break;
+                }
+            }
+        } catch (const std::exception& e) {
+            if (msg_type == IdeMsgType::EvalReq) {
+                EvalResponse err_resp;
+                err_resp.ok = false;
+                err_resp.error_msg = keel::format("Internal worker error: {}", e.what());
+                auto ef = encode_eval_resp(item.frame.request_id, err_resp);
+                if (ef.is_ok()) keel::discard(target_ch.send(ef.value()));
+            } else {
+                sendError(
+                    item.frame.request_id,
+                    keel::as<keel::i32>(keel::ErrorCode::Unknown),
+                    keel::format("Internal worker error: {}", e.what()).as_ref(),
+                    target_ch
+                );
+            }
+        } catch (...) {
+            if (msg_type == IdeMsgType::EvalReq) {
+                EvalResponse err_resp;
+                err_resp.ok = false;
+                err_resp.error_msg = keel::String::from("Unknown internal worker error");
+                auto ef = encode_eval_resp(item.frame.request_id, err_resp);
+                if (ef.is_ok()) keel::discard(target_ch.send(ef.value()));
+            } else {
+                sendError(
+                    item.frame.request_id,
+                    keel::as<keel::i32>(keel::ErrorCode::Unknown),
+                    "Unknown internal worker error",
+                    target_ch
+                );
             }
         }
     }
 
-    {
-        keel::LockGuard<keel::Mutex> lock(hub.queue_mutex);
-        hub.stopping = true;
-    }
-
-    if (hub.listener.is_open()) {
-        hub.listener.close();
-    }
-    if (hub.accept_started) {
-        hub.accept_thread.join();
-        hub.accept_started = false;
-    }
-
-    keel::Array<keel::Arc<ClientPeer>> remaining_peers;
-    {
-        keel::LockGuard<keel::Mutex> lock(hub.clients_mutex);
-        remaining_peers = keel::move(hub.peers);
-    }
-    for (keel::usize i = 0u; i < remaining_peers.size(); ++i) {
-        remaining_peers[i]->channel.close();
-        if (remaining_peers[i]->thread_started) {
-            remaining_peers[i]->rx_thread.join();
-            remaining_peers[i]->thread_started = false;
-        }
-    }
-    remaining_peers.clear();
-
-    if (reader_res.is_ok()) {
-        channel.close();
-        reader_res.value().join();
-    }
-    activeHub_ = nullptr;
     return 0;
 }
 
