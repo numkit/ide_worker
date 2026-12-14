@@ -95,6 +95,8 @@ if(NOT TARGET keel::imagefile)
 endif()
 
 add_library(numkit_ide_worker STATIC
+    src/ide_value_format.cpp
+    src/ide_var_service.cpp
     src/ide_session.cpp
     src/ide_figure_service.cpp
 )
