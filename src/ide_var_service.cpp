@@ -493,7 +493,7 @@ void handleGetVarTile(
         const keel::usize total_cols = time_off + tp->width();
 
         VarTileResponse resp;
-        resp.class_name = keel::String::from(tp->isTimetable ? "timetable" : "table");
+        resp.class_name = formatValueClassName(*val);
         resp.dtype = WireDType::Object;
         resp.dims.push_back(keel::as<keel::u64>(tp->nrows));
         resp.dims.push_back(keel::as<keel::u64>(tp->width()));
@@ -561,7 +561,7 @@ void handleGetVarTile(
     const keel::usize total_cols = lay.total_cols;
 
     VarTileResponse resp;
-    resp.class_name = val->isObject() ? val->objectClassName() : keel::String::from(mtypeName(val->type()));
+    resp.class_name = formatValueClassName(*val);
     resp.dtype = toWireDType(val->type());
     for (keel::i32 i = 0; i < d.ndim(); ++i) {
         resp.dims.push_back(keel::as<keel::u64>(d.dim(i)));
@@ -870,13 +870,7 @@ void handleInspectPath(
             TableColumnMeta tc;
             tc.name = keel::String::from(col_name);
             const ValueType cvt = col_val.type();
-            if (col_val.isObject()) {
-                tc.class_name = col_val.objectClassName();
-            } else if (cvt == ValueType::COMPLEX || cvt == ValueType::COMPLEX_SINGLE) {
-                tc.class_name = keel::format("complex {}", mtypeName(cvt));
-            } else {
-                tc.class_name = keel::String::from(mtypeName(cvt));
-            }
+            tc.class_name = formatValueClassName(col_val);
             tc.units = keel::String::from(units);
             tc.description = keel::String::from(desc);
             tc.dtype = toWireDType(cvt);

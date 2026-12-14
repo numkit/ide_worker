@@ -1045,3 +1045,92 @@ TEST(IdeSessionTest, EvalErrorPropagatesCrossFileStackTrace)
     thr.value().join();
     (void)keel::fs_remove_all(tmp_dir.as_ref());
 }
+
+TEST(IdeSessionTest, ComplexAndSparseDisplayClassNames)
+{
+    keel::ipc::ChannelOptions opts{};
+    opts.magic = kIdeMagic;
+    auto pair = keel::ipc::IpcChannel::create_pair(opts);
+    ASSERT_TRUE(pair.is_ok());
+
+    keel::ipc::IpcChannel client = keel::move(pair.value().first);
+    keel::ipc::IpcChannel server = keel::move(pair.value().second);
+
+    IdeSession session;
+    auto thr = keel::Thread::spawn([&]() {
+        (void)session.runBlocking(server);
+    }, "ide-class-names");
+    ASSERT_TRUE(thr.is_ok());
+
+    keel::u32 req_id = 1u;
+    EvalRequest ereq;
+    ereq.code = keel::String::from(
+        "cd = 3 - 4i;\n"
+        "cs = single(1 + 2i);\n"
+        "sd = sparse([1, 2], [1, 2], [10, 20], 4, 4);\n"
+        "sc = sparse([1, 2], [1, 2], [3 + 4i, -5i], 4, 4);\n"
+        "sl = sparse(eye(3) > 0);\n"
+        "st = struct('cplx', 2 - 5i, 'sp', sd);\n"
+        "lang_cd = class(cd);\n"
+        "lang_cs = class(cs);\n"
+    );
+    ASSERT_TRUE(client.send(encode_eval_req(req_id, ereq).value()).is_ok());
+    auto msg = waitForResponse(client, req_id++, IdeMsgType::EvalResp);
+    auto er = decode_eval_resp(msg.reply.bytes());
+    ASSERT_TRUE(er.is_ok());
+    EXPECT_TRUE(er.value().ok);
+    ASSERT_TRUE(msg.workspace.has_value());
+
+    const auto* v_cd = findVar(*msg.workspace, "cd");
+    const auto* v_cs = findVar(*msg.workspace, "cs");
+    const auto* v_sd = findVar(*msg.workspace, "sd");
+    const auto* v_sc = findVar(*msg.workspace, "sc");
+    const auto* v_sl = findVar(*msg.workspace, "sl");
+    const auto* v_lang_cd = findVar(*msg.workspace, "lang_cd");
+    const auto* v_lang_cs = findVar(*msg.workspace, "lang_cs");
+    ASSERT_NE(v_cd, nullptr);
+    ASSERT_NE(v_cs, nullptr);
+    ASSERT_NE(v_sd, nullptr);
+    ASSERT_NE(v_sc, nullptr);
+    ASSERT_NE(v_sl, nullptr);
+    ASSERT_NE(v_lang_cd, nullptr);
+    ASSERT_NE(v_lang_cs, nullptr);
+
+    EXPECT_EQ(v_cd->class_name, "complex double");
+    EXPECT_EQ(v_cs->class_name, "complex single");
+    EXPECT_EQ(v_sd->class_name, "sparse double");
+    EXPECT_EQ(v_sc->class_name, "sparse complex double");
+    EXPECT_EQ(v_sl->class_name, "sparse logical");
+    EXPECT_EQ(v_sd->preview, "[4x4 sparse double] (2 nnz)");
+    EXPECT_EQ(v_sc->preview, "[4x4 sparse complex double] (2 nnz)");
+    EXPECT_EQ(v_sl->preview, "[3x3 sparse logical] (3 nnz)");
+    // MATLAB language class() semantics must stay untouched!
+    EXPECT_EQ(v_lang_cd->preview, "'double'");
+    EXPECT_EQ(v_lang_cs->preview, "'single'");
+
+    // VarTileResponse must carry matching formatted class_name
+    VarTileRequest treq;
+    treq.root_name = keel::String::from("cd");
+    treq.rows = 1u;
+    treq.cols = 1u;
+    ASSERT_TRUE(client.send(encode_var_tile_req(req_id, treq).value()).is_ok());
+    auto tmsg = waitForResponse(client, req_id++, IdeMsgType::VarTileResp);
+    auto tr = decode_var_tile_resp(tmsg.reply.bytes());
+    ASSERT_TRUE(tr.is_ok());
+    EXPECT_EQ(tr.value().class_name, "complex double");
+
+    // InspectPath children for struct fields must carry formatted class_name
+    InspectPathRequest ireq;
+    ireq.root_name = keel::String::from("st");
+    ASSERT_TRUE(client.send(encode_inspect_path_req(req_id, ireq).value()).is_ok());
+    auto imsg = waitForResponse(client, req_id++, IdeMsgType::InspectPathResp);
+    auto ir = decode_inspect_path_resp(imsg.reply.bytes());
+    ASSERT_TRUE(ir.is_ok());
+    ASSERT_EQ(ir.value().children.size(), 2u);
+    EXPECT_EQ(ir.value().children[0u].class_name, "complex double");
+    EXPECT_EQ(ir.value().children[1u].class_name, "sparse double");
+
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::ShutdownReq), req_id).is_ok());
+    (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
+    thr.value().join();
+}

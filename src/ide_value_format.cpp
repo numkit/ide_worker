@@ -321,6 +321,30 @@ keel::String formatObjectElemDisplay(const Value& val, keel::usize idx) {
     return st->native->formatDisplay();
 }
 
+keel::String formatValueClassName(const Value& val) {
+    if (const TablePayload* tp = tablePayloadConst(val)) {
+        return keel::String::from(tp->isTimetable ? "timetable" : "table");
+    }
+    if (val.isObject()) {
+        keel::String cls = val.objectClassName();
+        if (cls.empty()) {
+            return keel::String::from("object");
+        }
+        return cls;
+    }
+    const ValueType vt = val.type();
+    const bool is_cplx = (vt == ValueType::COMPLEX || vt == ValueType::COMPLEX_SINGLE);
+    if (val.isSparse()) {
+        return is_cplx
+            ? keel::format("sparse complex {}", mtypeName(vt))
+            : keel::format("sparse {}", mtypeName(vt));
+    }
+    if (is_cplx) {
+        return keel::format("complex {}", mtypeName(vt));
+    }
+    return keel::String::from(mtypeName(vt));
+}
+
 keel::String buildValuePreview(const Value& val) {
     const ValueType vt = val.type();
     if (vt == ValueType::EMPTY || (val.isEmpty() && !val.isStruct() && !val.isCell() && !val.isText())) {
@@ -328,10 +352,7 @@ keel::String buildValuePreview(const Value& val) {
     }
     if (val.isSparse()) {
         const Dims& d = val.dims();
-        const bool is_cplx = (vt == ValueType::COMPLEX || vt == ValueType::COMPLEX_SINGLE);
-        return is_cplx
-            ? keel::format("[{} sparse complex {}] ({} nnz)", formatDimsString(d), mtypeName(vt), val.sparseNnz())
-            : keel::format("[{} sparse {}] ({} nnz)", formatDimsString(d), mtypeName(vt), val.sparseNnz());
+        return keel::format("[{} {}] ({} nnz)", formatDimsString(d), formatValueClassName(val), val.sparseNnz());
     }
     if (val.isObject()) {
         if (const TablePayload* tp = tablePayloadConst(val)) {
@@ -346,8 +367,7 @@ keel::String buildValuePreview(const Value& val) {
             }
         }
         const Dims& d = val.dims();
-        const keel::String cls = val.objectClassName();
-        return keel::format("[{} {}]", formatDimsString(d), cls.empty() ? keel::StringRef("object") : cls.as_ref());
+        return keel::format("[{} {}]", formatDimsString(d), formatValueClassName(val));
     }
     if (val.isScalar()) {
         if (vt == ValueType::DOUBLE) return formatCompactDouble(val.toScalar());
@@ -381,9 +401,7 @@ keel::String buildValuePreview(const Value& val) {
 
     const Dims& d = val.dims();
     const bool is_cplx = (vt == ValueType::COMPLEX || vt == ValueType::COMPLEX_SINGLE);
-    keel::String out = is_cplx
-        ? keel::format("[{} complex {}]", formatDimsString(d), mtypeName(vt))
-        : keel::format("[{} {}]", formatDimsString(d), mtypeName(vt));
+    keel::String out = keel::format("[{} {}]", formatDimsString(d), formatValueClassName(val));
     const keel::usize n = val.numel();
     if (n > 0u && n <= 10u && (isFloatType(vt) || isIntegerType(vt) || vt == ValueType::LOGICAL)) {
         keel::ArenaTemp scratch = keel::get_scratch();
@@ -567,7 +585,7 @@ void formatTableTileCell(
             out_flags |= kTileCellDrillable;
             return;
         }
-        out_text = keel::format("[1x{} sparse {}]", nc, mtypeName(vt));
+        out_text = keel::format("[1x{} {}]", nc, formatValueClassName(col));
         out_flags = kTileCellDrillable;
         return;
     }
@@ -647,10 +665,7 @@ void formatTableTileCell(
             s.push_back(']');
             out_text = keel::move(s);
         } else {
-            const bool is_cplx = (vt == ValueType::COMPLEX || vt == ValueType::COMPLEX_SINGLE);
-            out_text = is_cplx
-                ? keel::format("[1x{} complex {}]", nc, mtypeName(vt))
-                : keel::format("[1x{} {}]", nc, mtypeName(vt));
+            out_text = keel::format("[1x{} {}]", nc, formatValueClassName(col));
         }
         out_flags = kTileCellDrillable;
         return;
@@ -929,7 +944,7 @@ WorkspaceVarEntry buildVarEntry(
     WorkspaceVarEntry e;
     e.name = keel::String::from(name);
     if (const TablePayload* tp = tablePayloadConst(val)) {
-        e.class_name = keel::String::from(tp->isTimetable ? "timetable" : "table");
+        e.class_name = formatValueClassName(val);
         e.preview = buildValuePreview(val);
         e.dtype = WireDType::Object;
         e.kind = VarKind::Object;
@@ -940,11 +955,7 @@ WorkspaceVarEntry buildVarEntry(
         e.dims.push_back(keel::as<keel::u64>(tp->width()));
         return e;
     }
-    if (val.isObject()) {
-        e.class_name = val.objectClassName();
-    } else {
-        e.class_name = keel::String::from(mtypeName(val.type()));
-    }
+    e.class_name = formatValueClassName(val);
     e.preview = buildValuePreview(val);
     e.dtype = toWireDType(val.type());
     e.kind = classifyVarKind(val);

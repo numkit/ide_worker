@@ -28,6 +28,7 @@ struct SliceLayout {
 
 [[nodiscard]] WireDType toWireDType(ValueType t) noexcept;
 [[nodiscard]] VarKind classifyVarKind(const Value& val) noexcept;
+[[nodiscard]] keel::String formatValueClassName(const Value& val);
 
 [[nodiscard]] keel::String formatCompactDouble(keel::f64 v);
 [[nodiscard]] keel::String formatComplexScalar(keel::c64 z);
