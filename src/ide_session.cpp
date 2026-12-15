@@ -636,7 +636,9 @@ void IdeSession::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcChannel& 
 
         engine_.clearCancel();
         evalRunning_.store(true, keel::MemoryOrder::Release);
-        r = engine_.evalSafe(ereq.code.as_ref());
+        r = !ereq.script_file.empty()
+            ? engine_.evalFileSourceSafe(ereq.code.as_ref(), /*suppressEntryDisplay=*/false)
+            : engine_.evalSafe(ereq.code.as_ref());
         evalRunning_.store(false, keel::MemoryOrder::Release);
     }
 

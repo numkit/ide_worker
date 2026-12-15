@@ -1336,3 +1336,239 @@ TEST(IdeSessionTest, ClcEmitsClearScreenInEvalAndDebug)
     (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
     thr.value().join();
 }
+
+TEST(IdeSessionTest, RunFunctionAndClassdefFilesAndMinrhsError)
+{
+    keel::ipc::ChannelOptions opts{};
+    opts.magic = kIdeMagic;
+    auto pair = keel::ipc::IpcChannel::create_pair(opts);
+    ASSERT_TRUE(pair.is_ok());
+
+    keel::ipc::IpcChannel client = keel::move(pair.value().first);
+    keel::ipc::IpcChannel server = keel::move(pair.value().second);
+
+    IdeSession session;
+    auto thr = keel::Thread::spawn([&]() {
+        (void)session.runBlocking(server);
+    }, "ide-fn-run-test");
+    ASSERT_TRUE(thr.is_ok());
+
+    keel::u32 req_id = 1u;
+
+    // 1. Running a function file with required args (incl. leading `%{...%}` block comment and
+    //    builtin-shadowing param name `sum`) invokes it with 0 args and fails with `numkit:minrhs`!
+    {
+        const keel::u32 id = req_id++;
+        EvalRequest ereq;
+        ereq.script_file = keel::String::from("sim_probe.m");
+        ereq.code = keel::String::from(
+            "%{\n"
+            "  Block comment header\n"
+            "%}\n"
+            "function out = sim_probe(pa, sum, fmc_cfg)\n"
+            "  x = 1;\n"
+            "  out = sum + fmc_cfg;\n"
+            "end\n"
+        );
+        ASSERT_TRUE(client.send(encode_eval_req(id, ereq).value()).is_ok());
+        auto msg = waitForResponse(client, id, IdeMsgType::EvalResp);
+        auto er = decode_eval_resp(msg.reply.bytes());
+        ASSERT_TRUE(er.is_ok());
+        EXPECT_FALSE(er.value().ok);
+        EXPECT_EQ(er.value().error_id, "numkit:minrhs");
+        EXPECT_EQ(er.value().error_msg, "Not enough input arguments.");
+        EXPECT_EQ(er.value().error_line, 6);
+    }
+
+    // 2. Omitted reserved-name param (`i`) and nested-closure-captured param also throw `numkit:minrhs`
+    {
+        const keel::u32 id = req_id++;
+        EvalRequest ereq;
+        ereq.script_file = keel::String::from("res_param_probe.m");
+        ereq.code = keel::String::from(
+            "function y = res_param_probe(i)\n"
+            "  y = i + 1;\n"
+            "end\n"
+        );
+        ASSERT_TRUE(client.send(encode_eval_req(id, ereq).value()).is_ok());
+        auto msg = waitForResponse(client, id, IdeMsgType::EvalResp);
+        auto er = decode_eval_resp(msg.reply.bytes());
+        ASSERT_TRUE(er.is_ok());
+        EXPECT_FALSE(er.value().ok);
+        EXPECT_EQ(er.value().error_id, "numkit:minrhs");
+        EXPECT_EQ(er.value().error_msg, "Not enough input arguments.");
+    }
+    {
+        const keel::u32 id = req_id++;
+        EvalRequest ereq;
+        ereq.script_file = keel::String::from("uv_param_probe.m");
+        ereq.code = keel::String::from(
+            "function y = uv_param_probe(x)\n"
+            "  y = inner();\n"
+            "  function r = inner()\n"
+            "    r = x + 1;\n"
+            "  end\n"
+            "end\n"
+        );
+        ASSERT_TRUE(client.send(encode_eval_req(id, ereq).value()).is_ok());
+        auto msg = waitForResponse(client, id, IdeMsgType::EvalResp);
+        auto er = decode_eval_resp(msg.reply.bytes());
+        ASSERT_TRUE(er.is_ok());
+        EXPECT_FALSE(er.value().ok);
+        EXPECT_EQ(er.value().error_id, "numkit:minrhs");
+        EXPECT_EQ(er.value().error_msg, "Not enough input arguments.");
+    }
+
+    // 2b. Nested function parameter shadowing outer local MUST throw `numkit:minrhs` (not steal outer var!)
+    {
+        const keel::u32 id = req_id++;
+        EvalRequest ereq;
+        ereq.script_file = keel::String::from("nested_shadow_probe.m");
+        ereq.code = keel::String::from(
+            "function y = nested_shadow_probe()\n"
+            "  a = 99;\n"
+            "  y = inner();\n"
+            "  function r = inner(a)\n"
+            "    r = a + 1;\n"
+            "  end\n"
+            "end\n"
+        );
+        ASSERT_TRUE(client.send(encode_eval_req(id, ereq).value()).is_ok());
+        auto msg = waitForResponse(client, id, IdeMsgType::EvalResp);
+        auto er = decode_eval_resp(msg.reply.bytes());
+        ASSERT_TRUE(er.is_ok());
+        EXPECT_FALSE(er.value().ok);
+        EXPECT_EQ(er.value().error_id, "numkit:minrhs");
+        EXPECT_EQ(er.value().error_msg, "Not enough input arguments.");
+    }
+
+    // 2c. 0-output function with `...` continuation + trailing text comment executes cleanly
+    {
+        const keel::u32 id = req_id++;
+        EvalRequest ereq;
+        ereq.script_file = keel::String::from("zero_out_probe.m");
+        ereq.code = keel::String::from(
+            "function ... no return value\n"
+            "  zero_out_probe()\n"
+            "  disp('zero_out_executed');\n"
+            "end\n"
+        );
+        ASSERT_TRUE(client.send(encode_eval_req(id, ereq).value()).is_ok());
+        auto msg = waitForResponse(client, id, IdeMsgType::EvalResp);
+        auto er = decode_eval_resp(msg.reply.bytes());
+        ASSERT_TRUE(er.is_ok());
+        EXPECT_TRUE(er.value().ok) << er.value().error_msg.c_str();
+        bool saw_out = false;
+        for (keel::usize i = 0u; i < msg.stdouts.size(); ++i) {
+            if (msg.stdouts[i].text.as_ref().find("zero_out_executed") != keel::kInvalidIndex) {
+                saw_out = true;
+            }
+        }
+        EXPECT_TRUE(saw_out);
+    }
+
+    // 3. Running a 0-arg / default-arg function file executes it and displays/sets `ans`
+    {
+        const keel::u32 id = req_id++;
+        EvalRequest ereq;
+        ereq.script_file = keel::String::from("default_arg_probe.m");
+        ereq.code = keel::String::from(
+            "function y = default_arg_probe(x)\n"
+            "  if nargin < 1\n"
+            "    x = 7;\n"
+            "  end\n"
+            "  y = x * 6;\n"
+            "end\n"
+        );
+        ASSERT_TRUE(client.send(encode_eval_req(id, ereq).value()).is_ok());
+        auto msg = waitForResponse(client, id, IdeMsgType::EvalResp);
+        auto er = decode_eval_resp(msg.reply.bytes());
+        ASSERT_TRUE(er.is_ok());
+        EXPECT_TRUE(er.value().ok) << er.value().error_msg.c_str();
+        ASSERT_TRUE(msg.workspace.has_value());
+        const auto* ans = findVar(*msg.workspace, "ans");
+        ASSERT_NE(ans, nullptr);
+        EXPECT_EQ(ans->preview, "42");
+    }
+
+    // 4. Running a classdef file invokes its 0-arg constructor and assigns `ans`
+    {
+        const keel::u32 id = req_id++;
+        EvalRequest ereq;
+        ereq.script_file = keel::String::from("CtorProbeClass.m");
+        ereq.code = keel::String::from(
+            "classdef (Sealed) CtorProbeClass\n"
+            "  properties\n"
+            "    v = 99;\n"
+            "  end\n"
+            "end\n"
+        );
+        ASSERT_TRUE(client.send(encode_eval_req(id, ereq).value()).is_ok());
+        auto msg = waitForResponse(client, id, IdeMsgType::EvalResp);
+        auto er = decode_eval_resp(msg.reply.bytes());
+        ASSERT_TRUE(er.is_ok());
+        EXPECT_TRUE(er.value().ok) << er.value().error_msg.c_str();
+        ASSERT_TRUE(msg.workspace.has_value());
+        const auto* ans = findVar(*msg.workspace, "ans");
+        ASSERT_NE(ans, nullptr);
+        EXPECT_EQ(ans->class_name, "CtorProbeClass");
+    }
+
+    // 5. Script with local function at the bottom still executes as a script
+    {
+        const keel::u32 id = req_id++;
+        EvalRequest ereq;
+        ereq.script_file = keel::String::from("script_with_local.m");
+        ereq.code = keel::String::from(
+            "s_local_ok = helper_add(3, 4);\n"
+            "function r = helper_add(a, b)\n"
+            "  r = a + b;\n"
+            "end\n"
+        );
+        ASSERT_TRUE(client.send(encode_eval_req(id, ereq).value()).is_ok());
+        auto msg = waitForResponse(client, id, IdeMsgType::EvalResp);
+        auto er = decode_eval_resp(msg.reply.bytes());
+        ASSERT_TRUE(er.is_ok());
+        EXPECT_TRUE(er.value().ok) << er.value().error_msg.c_str();
+        ASSERT_TRUE(msg.workspace.has_value());
+        const auto* sv = findVar(*msg.workspace, "s_local_ok");
+        ASSERT_NE(sv, nullptr);
+        EXPECT_EQ(sv->preview, "7");
+    }
+
+    // 6. DebugStart on a function file enters the function and hits a breakpoint inside it!
+    {
+        DebugStartRequest dreq;
+        dreq.script_file = keel::String::from("dbg_fn_probe.m");
+        dreq.code = keel::String::from(
+            "function out = dbg_fn_probe()\n"
+            "  a_in_fn = 10;\n"
+            "  out = a_in_fn + 5;\n"
+            "end\n"
+        );
+        dreq.breakpoints.push_back(3u);
+        ASSERT_TRUE(client.send(encode_debug_start_req(req_id, dreq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::DebugStateResp);
+        auto dr = decode_debug_state_resp(msg.reply.bytes());
+        ASSERT_TRUE(dr.is_ok());
+        EXPECT_TRUE(dr.value().paused);
+        EXPECT_EQ(dr.value().line, 3u);
+        EXPECT_EQ(dr.value().function_name, "dbg_fn_probe");
+        ASSERT_TRUE(msg.workspace.has_value());
+        const auto* av = findVar(*msg.workspace, "a_in_fn");
+        ASSERT_NE(av, nullptr);
+        EXPECT_EQ(av->preview, "10");
+
+        DebugStepRequest cont;
+        cont.action = WireDebugAction::Continue;
+        ASSERT_TRUE(client.send(encode_debug_step_req(req_id, cont).value()).is_ok());
+        auto cmsg = waitForResponse(client, req_id++, IdeMsgType::DebugStateResp);
+        auto cdr = decode_debug_state_resp(cmsg.reply.bytes());
+        ASSERT_TRUE(cdr.is_ok());
+        EXPECT_FALSE(cdr.value().paused);
+    }
+
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::ShutdownReq), req_id).is_ok());
+    (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
+    thr.value().join();
+}
