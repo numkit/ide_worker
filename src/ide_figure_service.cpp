@@ -16,6 +16,7 @@
 #include <numkit/graphics/graphics_scene.hpp>
 #include <numkit/value/cell_ops.hpp>
 #include <numkit/value/string_ops.hpp>
+#include <numkit/value/coercions.hpp>
 
 namespace numkit::ide {
 
@@ -36,7 +37,7 @@ namespace {
         return false;
     }
     keel::ArenaTemp scratch = keel::get_scratch();
-    const keel::ArrayRef<keel::f64> dv = v.viewDouble(scratch);
+    const keel::ArrayRef<keel::f64> dv = coerce::viewDouble(v, scratch);
     out = WireRgb(
         clampByte01(dv[0u]),
         clampByte01(dv[1u]),
@@ -57,10 +58,10 @@ struct FastVecReader {
         if (v.isNumeric() && !v.isEmpty()) {
             r.len = v.numel();
             if (v.type() == ValueType::DOUBLE) {
-                r.dbl = v.doubleData();
+                r.dbl = v.data<keel::f64>();
             } else {
                 r.owned.resize(r.len);
-                v.copyAsDouble(r.owned.data());
+                coerce::copyAsDouble(v, r.owned.data());
             }
         } else if (fallback_len > 0u) {
             r.len = fallback_len;
@@ -116,7 +117,7 @@ struct FastVecReader {
     keel::Array<keel::f64> out;
     if (!v.isNumeric() || v.isEmpty()) return out;
     out.resize(v.numel());
-    v.copyAsDouble(out.data());
+    coerce::copyAsDouble(v, out.data());
     return out;
 }
 
@@ -125,15 +126,15 @@ struct FastVecReader {
     if (v.isText()) {
         return v.toString();
     }
-    if (v.type() == ValueType::LOGICAL && v.logicalData() != nullptr) {
-        return keel::String::from(v.logicalData()[0u] ? "on" : "off");
+    if (v.type() == ValueType::LOGICAL && v.logicalSpan().data() != nullptr) {
+        return keel::String::from(v.logicalSpan().data()[0u] ? "on" : "off");
     }
     if (v.isNumeric() && v.isScalar()) {
         if (!v.isComplex()) {
             return keel::format("{}", v.toScalar());
         }
         keel::ArenaTemp scratch = keel::get_scratch();
-        return keel::format("{}", v.viewDouble(scratch)[0u]);
+        return keel::format("{}", coerce::viewDouble(v, scratch)[0u]);
     }
     return {};
 }
@@ -162,7 +163,7 @@ struct FastVecReader {
         return v.toScalar();
     }
     keel::ArenaTemp scratch = keel::get_scratch(mr);
-    return v.viewDouble(scratch)[0u];
+    return coerce::viewDouble(v, scratch)[0u];
 }
 
 [[nodiscard]] keel::Array<keel::String> extractStringList(const Value& v) {
@@ -261,7 +262,7 @@ void buildColormapLut256(
         if (cm.isNumeric() && cm.dims().cols() == 3u && cm.dims().rows() >= 2u) {
             const keel::usize rows = cm.dims().rows();
             keel::ArenaTemp scratch = keel::get_scratch(mr);
-            const keel::ArrayRef<keel::f64> cmv = cm.viewDouble(scratch);
+            const keel::ArrayRef<keel::f64> cmv = coerce::viewDouble(cm, scratch);
             keel::Array<WireRgb> src;
             src.resize(rows);
             for (keel::usize r = 0u; r < rows; ++r) {
@@ -535,7 +536,7 @@ void decimateScatter2D(
     const bool vec_cdata = !rgb_cdata && cdata_val.isNumeric() && cdata_val.numel() == n && !(cdata_val.dims().rows() == 1u && cdata_val.dims().cols() == 3u && n == 3u);
     const FastVecReader cr = vec_cdata ? FastVecReader::fromValue(cdata_val) : FastVecReader{};
     keel::ArenaTemp cdata_scratch = keel::get_scratch();
-    const keel::ArrayRef<keel::f64> rgb_cdv = rgb_cdata ? cdata_val.viewDouble(cdata_scratch) : keel::ArrayRef<keel::f64>{};
+    const keel::ArrayRef<keel::f64> rgb_cdv = rgb_cdata ? coerce::viewDouble(cdata_val, cdata_scratch) : keel::ArrayRef<keel::f64>{};
 
     constexpr keel::usize kExactScatterMax = 25000u;
     if (n <= kExactScatterMax) {
@@ -688,9 +689,9 @@ void computeBoxSummaries(
     const keel::usize rows = y_val.dims().rows();
     const keel::usize cols = y_val.dims().cols();
     keel::ArenaTemp scratch = keel::get_scratch();
-    const keel::ArrayRef<keel::f64> yv_dbl = y_val.viewDouble(scratch);
+    const keel::ArrayRef<keel::f64> yv_dbl = coerce::viewDouble(y_val, scratch);
     if (x_val.isNumeric() && !x_val.isEmpty() && x_val.numel() == y_val.numel()) {
-        const keel::ArrayRef<keel::f64> xv_dbl = x_val.viewDouble(scratch);
+        const keel::ArrayRef<keel::f64> xv_dbl = coerce::viewDouble(x_val, scratch);
         // Grouped by distinct X values
         keel::Array<keel::f64> groups;
         for (keel::usize i = 0u; i < xv_dbl.size(); ++i) {
@@ -770,10 +771,10 @@ void extractGrid2DDownsampled(
     const bool has_c_mat = c_val.isNumeric() && c_val.dims().rows() == src_r && c_val.dims().cols() == src_c;
 
     keel::ArenaTemp scratch = keel::get_scratch();
-    const keel::ArrayRef<keel::f64> zv_dbl = z_val.viewDouble(scratch);
-    const keel::ArrayRef<keel::f64> xv_dbl = x_val.isNumeric() ? x_val.viewDouble(scratch) : keel::ArrayRef<keel::f64>{};
-    const keel::ArrayRef<keel::f64> yv_dbl = y_val.isNumeric() ? y_val.viewDouble(scratch) : keel::ArrayRef<keel::f64>{};
-    const keel::ArrayRef<keel::f64> cv_dbl = has_c_mat ? c_val.viewDouble(scratch) : keel::ArrayRef<keel::f64>{};
+    const keel::ArrayRef<keel::f64> zv_dbl = coerce::viewDouble(z_val, scratch);
+    const keel::ArrayRef<keel::f64> xv_dbl = x_val.isNumeric() ? coerce::viewDouble(x_val, scratch) : keel::ArrayRef<keel::f64>{};
+    const keel::ArrayRef<keel::f64> yv_dbl = y_val.isNumeric() ? coerce::viewDouble(y_val, scratch) : keel::ArrayRef<keel::f64>{};
+    const keel::ArrayRef<keel::f64> cv_dbl = has_c_mat ? coerce::viewDouble(c_val, scratch) : keel::ArrayRef<keel::f64>{};
 
     auto mapIdx = [](keel::usize i, keel::usize dst_n, keel::usize src_n) -> keel::usize {
         if (dst_n <= 1u || src_n <= 1u) return 0u;
@@ -919,7 +920,7 @@ void projectHeatmapAxes(
         const Value pos = scene.getProperty(hm_id, "Position", mr);
         if (pos.isNumeric() && pos.numel() >= 4u) {
             keel::ArenaTemp scratch = keel::get_scratch(mr);
-            const keel::ArrayRef<keel::f64> pv = pos.viewDouble(scratch);
+            const keel::ArrayRef<keel::f64> pv = coerce::viewDouble(pos, scratch);
             ax.pos_left = pv[0u];
             ax.pos_bottom = pv[1u];
             ax.pos_width = pv[2u];
@@ -980,7 +981,7 @@ void projectHeatmapAxes(
         const Value cl = scene.getProperty(hm_id, "ColorLimits", mr);
         if (cl.isNumeric() && cl.numel() >= 2u) {
             keel::ArenaTemp scratch = keel::get_scratch(mr);
-            const keel::ArrayRef<keel::f64> clv = cl.viewDouble(scratch);
+            const keel::ArrayRef<keel::f64> clv = coerce::viewDouble(cl, scratch);
             if (keel::is_finite(clv[0u]) && keel::is_finite(clv[1u])) {
                 clo = clv[0u];
                 chi = clv[1u];
@@ -1031,7 +1032,7 @@ void projectStandardAxes(
         const Value pos = scene.getProperty(ax_id, "Position", mr);
         if (pos.isNumeric() && pos.numel() >= 4u) {
             keel::ArenaTemp scratch = keel::get_scratch(mr);
-            const keel::ArrayRef<keel::f64> pv = pos.viewDouble(scratch);
+            const keel::ArrayRef<keel::f64> pv = coerce::viewDouble(pos, scratch);
             dst.pos_left = pv[0u];
             dst.pos_bottom = pv[1u];
             dst.pos_width = pv[2u];
@@ -1057,7 +1058,7 @@ void projectStandardAxes(
         const Value lv = scene.getProperty(id, prop, mr);
         if (!lv.isNumeric() || lv.numel() < 2u) return false;
         keel::ArenaTemp scratch = keel::get_scratch(mr);
-        const keel::ArrayRef<keel::f64> lvv = lv.viewDouble(scratch);
+        const keel::ArrayRef<keel::f64> lvv = coerce::viewDouble(lv, scratch);
         const keel::f64 lo = lvv[0u];
         const keel::f64 hi = lvv[1u];
         if (keel::is_finite(lo) && keel::is_finite(hi) && hi > lo) {
@@ -1134,7 +1135,7 @@ void projectStandardAxes(
             const Value dar = scene.getProperty(ax_id, "DataAspectRatio", mr);
             if (dar.isNumeric() && dar.numel() >= 2u) {
                 keel::ArenaTemp scratch = keel::get_scratch(mr);
-                const keel::ArrayRef<keel::f64> dv = dar.viewDouble(scratch);
+                const keel::ArrayRef<keel::f64> dv = coerce::viewDouble(dar, scratch);
                 if (dv[0u] > 0.0 && dv[1u] > 0.0) {
                     dst.has_data_aspect = true;
                     dst.dar_x = dv[0u];
@@ -1147,7 +1148,7 @@ void projectStandardAxes(
             const Value pba = scene.getProperty(ax_id, "PlotBoxAspectRatio", mr);
             if (pba.isNumeric() && pba.numel() >= 2u) {
                 keel::ArenaTemp scratch = keel::get_scratch(mr);
-                const keel::ArrayRef<keel::f64> pv = pba.viewDouble(scratch);
+                const keel::ArrayRef<keel::f64> pv = coerce::viewDouble(pba, scratch);
                 if (pv[0u] > 0.0 && pv[1u] > 0.0) {
                     dst.has_pba = true;
                     dst.pba_x = pv[0u];
@@ -1207,7 +1208,7 @@ void projectStandardAxes(
             const Value vv = scene.getProperty(ax_id, "View", mr);
             if (vv.isNumeric() && vv.numel() >= 2u) {
                 keel::ArenaTemp scratch = keel::get_scratch(mr);
-                const keel::ArrayRef<keel::f64> vvv = vv.viewDouble(scratch);
+                const keel::ArrayRef<keel::f64> vvv = coerce::viewDouble(vv, scratch);
                 dst.view_az = vvv[0u];
                 dst.view_el = vvv[1u];
             }
@@ -1522,7 +1523,7 @@ void projectStandardAxes(
             ds.z.resize(nbx * nby);
             keel::f64 vmax = 0.0;
             auto scratch = keel::get_scratch(mr);
-            const auto vv = vals.viewDouble(scratch);
+            const auto vv = coerce::viewDouble(vals, scratch);
             for (keel::usize r = 0u; r < nbx; ++r) {
                 for (keel::usize c = 0u; c < nby; ++c) {
                     const keel::f64 v = vv[r + c * nbx];
@@ -1558,14 +1559,14 @@ void projectStandardAxes(
             const Value pos = scene.getProperty(cid, "Position", mr);
             if (pos.isNumeric() && pos.numel() >= 4u) {
                 keel::ArenaTemp scratch = keel::get_scratch(mr);
-                const keel::ArrayRef<keel::f64> pv = pos.viewDouble(scratch);
+                const keel::ArrayRef<keel::f64> pv = coerce::viewDouble(pos, scratch);
                 for (keel::usize k = 0u; k < 4u; ++k) ds.x.push_back(pv[k]);
             }
             if (scene.hasProperty(cid, "Curvature")) {
                 const Value cv = scene.getProperty(cid, "Curvature", mr);
                 if (cv.isNumeric() && cv.numel() >= 1u) {
                     keel::ArenaTemp scratch = keel::get_scratch(mr);
-                    const keel::ArrayRef<keel::f64> cvv = cv.viewDouble(scratch);
+                    const keel::ArrayRef<keel::f64> cvv = coerce::viewDouble(cv, scratch);
                     ds.aux1.push_back(cvv[0u]);
                     ds.aux1.push_back(cvv.size() >= 2u ? cvv[1u] : cvv[0u]);
                 }
@@ -1598,8 +1599,8 @@ void projectStandardAxes(
                 if (has_z) ds.z.reserve(out_nf * vpf);
 
                 auto scratch = keel::get_scratch(mr);
-                const auto fv = faces.viewDouble(scratch);
-                const auto vtv = verts.viewDouble(scratch);
+                const auto fv = coerce::viewDouble(faces, scratch);
+                const auto vtv = coerce::viewDouble(verts, scratch);
                 for (keel::usize f = 0u; f < nf; f += face_stride) {
                     for (keel::usize k = 0u; k < vpf; ++k) {
                         const keel::f64 raw_idx = fv[f + k * nf];
@@ -1743,7 +1744,7 @@ void projectStandardAxes(
             };
 
             auto scratch = keel::get_scratch(mr);
-            const auto cdv = cd.viewDouble(scratch);
+            const auto cdv = coerce::viewDouble(cd, scratch);
             if (cd.dims().ndim() >= 3 && cd.dims().dim(2) == 3u) {
                 ds.kind = WireChartKind::ImageRgb;
                 const keel::usize plane = src_r * src_c;
@@ -1818,7 +1819,7 @@ void projectStandardAxes(
             const Value pos = scene.getProperty(cid, "Position", mr);
             if (pos.isNumeric() && pos.numel() >= 2u) {
                 keel::ArenaTemp scratch = keel::get_scratch(mr);
-                const keel::ArrayRef<keel::f64> pv = pos.viewDouble(scratch);
+                const keel::ArrayRef<keel::f64> pv = coerce::viewDouble(pos, scratch);
                 ds.x.push_back(pv[0u]);
                 ds.y.push_back(pv[1u]);
                 if (pv.size() >= 3u) ds.z.push_back(pv[2u]);
@@ -1981,7 +1982,7 @@ FigureViewResponse buildFigureViewResponse(
         const Value fpos = scene.getProperty(fig_id, "Position", mr);
         if (fpos.isNumeric() && fpos.numel() >= 4u) {
             keel::ArenaTemp scratch = keel::get_scratch(mr);
-            const keel::ArrayRef<keel::f64> pv = fpos.viewDouble(scratch);
+            const keel::ArrayRef<keel::f64> pv = coerce::viewDouble(fpos, scratch);
             const keel::f64 fw = pv[2u];
             const keel::f64 fh = pv[3u];
             if (fw > 0.0 && fh > 0.0) {
@@ -2041,7 +2042,7 @@ FigureViewResponse buildFigureViewResponse(
             const Value pos = scene.getProperty(cid, "Position", mr);
             if (!pos.isNumeric() || pos.numel() < 4u) continue;
             keel::ArenaTemp scratch = keel::get_scratch(mr);
-            const keel::ArrayRef<keel::f64> pv = pos.viewDouble(scratch);
+            const keel::ArrayRef<keel::f64> pv = coerce::viewDouble(pos, scratch);
             WireAnnotationData an;
             an.node_id = cid;
             an.shape_type = keel::String::from("textbox");
@@ -2103,7 +2104,7 @@ FigureHitTestResponse handleFigureHitTest(
             const keel::usize r = keel::as<keel::usize>(ri);
             const keel::usize c = keel::as<keel::usize>(ci);
             keel::ArenaTemp scratch = keel::get_scratch(mr);
-            const keel::ArrayRef<keel::f64> cdv = cd.viewDouble(scratch);
+            const keel::ArrayRef<keel::f64> cdv = coerce::viewDouble(cd, scratch);
             resp.found = true;
             resp.series_node_id = req.axes_node_id;
             resp.point_index = r + c * rows;
@@ -2147,8 +2148,8 @@ FigureHitTestResponse handleFigureHitTest(
                 const Value xv = scene.getProperty(cid, "XData", mr);
                 const Value yv = scene.getProperty(cid, "YData", mr);
                 keel::ArenaTemp scratch = keel::get_scratch(mr);
-                const keel::ArrayRef<keel::f64> xvv = xv.viewDouble(scratch);
-                const keel::ArrayRef<keel::f64> yvv = yv.viewDouble(scratch);
+                const keel::ArrayRef<keel::f64> xvv = coerce::viewDouble(xv, scratch);
+                const keel::ArrayRef<keel::f64> yvv = coerce::viewDouble(yv, scratch);
                 const keel::f64 x0 = (xvv.size() >= 1u) ? xvv[0u] : 1.0;
                 const keel::f64 x1 = (xvv.size() >= 2u) ? xvv[xvv.size() - 1u] : keel::as<keel::f64>(cols);
                 const keel::f64 y0 = (yvv.size() >= 1u) ? yvv[0u] : 1.0;
@@ -2160,7 +2161,7 @@ FigureHitTestResponse handleFigureHitTest(
                 if (ci >= 0 && ci < keel::as<keel::i64>(cols) && ri >= 0 && ri < keel::as<keel::i64>(rows)) {
                     const keel::usize r = keel::as<keel::usize>(ri);
                     const keel::usize c = keel::as<keel::usize>(ci);
-                    const keel::ArrayRef<keel::f64> cdv = cd.viewDouble(scratch);
+                    const keel::ArrayRef<keel::f64> cdv = coerce::viewDouble(cd, scratch);
                     resp.found = true;
                     resp.series_node_id = cid;
                     resp.point_index = r + c * rows;
@@ -2304,8 +2305,8 @@ FigureInteractResponse handleFigureInteract(
 
     auto makePair = [&](keel::f64 a, keel::f64 b) -> Value {
         Value v = Value::matrix(1u, 2u, ValueType::DOUBLE, mr);
-        v.doubleDataMut()[0u] = a;
-        v.doubleDataMut()[1u] = b;
+        v.dataMut<keel::f64>()[0u] = a;
+        v.dataMut<keel::f64>()[1u] = b;
         return v;
     };
 
@@ -2431,7 +2432,7 @@ FigureInteractResponse handleFigureInteract(
             if (pal != nullptr && pal_n > 0) {
                 const keel::usize n = keel::as<keel::usize>(pal_n);
                 Value cm = Value::matrix(n, 3u, ValueType::DOUBLE, mr);
-                keel::f64* d = cm.doubleDataMut();
+                keel::f64* d = cm.dataMut<keel::f64>();
                 for (keel::usize r = 0u; r < n; ++r) {
                     d[r + 0u * n] = keel::as<keel::f64>(pal[r * 3u + 0u]) / 255.0;
                     d[r + 1u * n] = keel::as<keel::f64>(pal[r * 3u + 1u]) / 255.0;

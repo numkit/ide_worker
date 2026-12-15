@@ -10,6 +10,7 @@
 #include <numkit/value/fn_handle.hpp>
 #include <numkit/value/cell_ops.hpp>
 #include <numkit/value/string_ops.hpp>
+#include <numkit/value/coercions.hpp>
 
 namespace numkit::ide {
 
@@ -376,7 +377,7 @@ keel::String buildValuePreview(const Value& val) {
         if (vt == ValueType::DOUBLE) return formatCompactDouble(val.toScalar());
         if (vt == ValueType::SINGLE) return formatCompactDouble(val.toScalar());
         if (vt == ValueType::LOGICAL) return keel::String::from(val.toBool() ? "true" : "false");
-        if (vt == ValueType::COMPLEX || vt == ValueType::COMPLEX_SINGLE) return formatComplexScalar(val.toComplex());
+        if (vt == ValueType::COMPLEX || vt == ValueType::COMPLEX_SINGLE) return formatComplexScalar(coerce::toComplex(val));
         if (isIntegerType(vt)) return formatIntegerAt(val, 0u);
         if (vt == ValueType::CHAR) return keel::format("'{}'", val.toString());
         if (vt == ValueType::STRING) {
@@ -408,13 +409,13 @@ keel::String buildValuePreview(const Value& val) {
     const keel::usize n = val.numel();
     if (n > 0u && n <= 10u && (isFloatType(vt) || isIntegerType(vt) || vt == ValueType::LOGICAL)) {
         keel::ArenaTemp scratch = keel::get_scratch();
-        const keel::ArrayRef<keel::c64> cv = is_cplx ? val.viewComplex(scratch) : keel::ArrayRef<keel::c64>{};
-        const keel::ArrayRef<keel::f64> dv = (!is_cplx && isFloatType(vt)) ? val.viewDouble(scratch) : keel::ArrayRef<keel::f64>{};
+        const keel::ArrayRef<keel::c64> cv = is_cplx ? coerce::viewComplex(val, scratch) : keel::ArrayRef<keel::c64>{};
+        const keel::ArrayRef<keel::f64> dv = (!is_cplx && isFloatType(vt)) ? coerce::viewDouble(val, scratch) : keel::ArrayRef<keel::f64>{};
         out.append(" [");
         for (keel::usize i = 0u; i < n; ++i) {
             if (i > 0u) out.push_back(' ');
             if (vt == ValueType::LOGICAL) {
-                out.append(val.logicalData()[i] ? "1" : "0");
+                out.append(val.logicalSpan().data()[i] ? "1" : "0");
             } else if (isIntegerType(vt)) {
                 out.append(formatIntegerAt(val, i));
             } else if (is_cplx) {
@@ -529,7 +530,7 @@ void formatTableTileCell(
     }
 
     if (col.isChar()) {
-        const char* cd = col.charData();
+        const char* cd = col.data<char>();
         if (!cd) {
             out_text.clear();
             return;
@@ -594,7 +595,7 @@ void formatTableTileCell(
     }
 
     if (col.isLogical()) {
-        const keel::u8* lp = col.logicalData();
+        const keel::u8* lp = col.logicalSpan().data();
         if (nc == 1u) {
             out_text = keel::String::from((lp && lp[row] != 0u) ? "true" : "false");
             out_flags = is_time_col ? 0u : kTileCellEditable;
@@ -618,28 +619,28 @@ void formatTableTileCell(
     if (col.isNumeric()) {
         auto formatElem = [&](keel::usize idx, bool& is_nan_out) -> keel::String {
             if (vt == ValueType::DOUBLE) {
-                const keel::f64* p = col.doubleData();
+                const keel::f64* p = col.data<keel::f64>();
                 if (!p) return keel::String::from("0");
                 const keel::f64 v = p[idx];
                 is_nan_out = keel::is_nan(v);
                 return formatCompactDouble(v);
             }
             if (vt == ValueType::SINGLE) {
-                const keel::f32* p = col.singleData();
+                const keel::f32* p = col.data<keel::f32>();
                 if (!p) return keel::String::from("0");
                 const keel::f64 v = keel::as<keel::f64>(p[idx]);
                 is_nan_out = keel::is_nan(v);
                 return formatCompactDouble(v);
             }
             if (vt == ValueType::COMPLEX) {
-                const keel::c64* p = col.complexData();
+                const keel::c64* p = col.data<keel::c64>();
                 if (!p) return keel::String::from("0+0i");
                 const keel::c64 z = p[idx];
                 is_nan_out = keel::is_nan(z.re) || keel::is_nan(z.im);
                 return formatComplexScalar(z);
             }
             if (vt == ValueType::COMPLEX_SINGLE) {
-                const keel::c32* p = col.complexSingleData();
+                const keel::c32* p = col.data<keel::c32>();
                 if (!p) return keel::String::from("0+0i");
                 const keel::c32 z = p[idx];
                 const keel::c64 z64(keel::as<keel::f64>(z.real()), keel::as<keel::f64>(z.imag()));
@@ -812,28 +813,28 @@ VarStatsData computeVarStatsStrided(
     };
 
     if (vt == ValueType::DOUBLE) {
-        const keel::f64* p = val.doubleData();
+        const keel::f64* p = val.data<keel::f64>();
         if (p) {
             visit_indices([&](keel::usize idx) { push_val(p[idx]); });
         }
     } else if (vt == ValueType::LOGICAL) {
-        const keel::u8* p = val.logicalData();
+        const keel::u8* p = val.logicalSpan().data();
         if (p) {
             visit_indices([&](keel::usize idx) { push_val(p[idx] ? 1.0 : 0.0); });
         }
     } else if (vt == ValueType::COMPLEX) {
-        const keel::c64* p = val.complexData();
+        const keel::c64* p = val.data<keel::c64>();
         if (p) {
             visit_indices([&](keel::usize idx) { push_val(keel::abs(p[idx])); });
         }
     } else if (vt == ValueType::COMPLEX_SINGLE) {
-        const keel::c32* p = val.complexSingleData();
+        const keel::c32* p = val.data<keel::c32>();
         if (p) {
             visit_indices([&](keel::usize idx) { push_val(keel::as<keel::f64>(keel::abs(p[idx]))); });
         }
     } else {
         keel::ArenaTemp scratch = keel::get_scratch();
-        const keel::ArrayRef<keel::f64> dv = val.viewDouble(scratch);
+        const keel::ArrayRef<keel::f64> dv = coerce::viewDouble(val, scratch);
         visit_indices([&](keel::usize idx) { push_val(dv[idx]); });
     }
 

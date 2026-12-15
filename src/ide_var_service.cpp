@@ -6,6 +6,7 @@
 #include <keel/format.h>
 #include <keel/math.h>
 #include <keel/memory.h>
+#include <keel/array.h>
 #include <numkit/core/lexer.hpp>
 #include <numkit/core/parser.hpp>
 #include <numkit/value/error.hpp>
@@ -649,7 +650,7 @@ void handleGetVarTile(
                 }
             }
         } else if (val->type() == ValueType::COMPLEX_SINGLE) {
-            const keel::c32* src = val->complexSingleData();
+            const keel::c32* src = val->data<keel::c32>();
             keel::c64* dst = reinterpret_cast<keel::c64*>(resp.raw_bytes.data());
             if (src) {
                 for (keel::usize c = 0u; c < tc; ++c) {

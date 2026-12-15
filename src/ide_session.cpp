@@ -10,6 +10,7 @@
 #include <keel/smart_ptr.h>
 #include <keel/sync.h>
 #include <keel/thread.h>
+#include <keel/array.h>
 #include <numkit/graphics/library.hpp>
 
 #include <exception>

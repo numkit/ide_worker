@@ -6,6 +6,7 @@
 #include <keel/process.h>
 #include <keel/thread.h>
 #include <keel/time.h>
+#include <keel/array.h>
 
 #include <numkit/ide/ide_protocol.hpp>
 #include <numkit/ide/ide_session.hpp>
