@@ -11,6 +11,7 @@
 #include <numkit/value/error.hpp>
 #include <numkit/value/sparse_ops.hpp>
 #include <numkit/value/table_payload.hpp>
+#include <numkit/value/subscripts.hpp>
 
 #include <exception>
 
@@ -213,7 +214,7 @@ const Value* resolveValuePath(
                 err_out = keel::String::from("Struct element index out of range");
                 return nullptr;
             }
-            temp_owners.push_back(cur->elemAt(keel::as<keel::usize>(st.index)));
+            temp_owners.push_back(elemAt(*cur, keel::as<keel::usize>(st.index)));
             cur = &temp_owners.back();
         } else if (st.kind == StepKind::CellElem) {
             if (!cur->isCell() || st.index >= cur->numel()) {
@@ -283,7 +284,7 @@ bool mutateStructAtPath(
             err_out = keel::String::from("Struct element index out of range");
             return false;
         }
-        Value elem = cur.elemAt(keel::as<keel::usize>(st.index));
+        Value elem = elemAt(cur, keel::as<keel::usize>(st.index));
         if (!mutateStructAtPath(elem, path, depth + 1u, req, err_out)) {
             return false;
         }

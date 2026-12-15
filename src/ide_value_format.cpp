@@ -352,7 +352,7 @@ keel::String buildValuePreview(const Value& val) {
     }
     if (val.isSparse()) {
         const Dims& d = val.dims();
-        return keel::format("[{} {}] ({} nnz)", formatDimsString(d), formatValueClassName(val), val.sparseNnz());
+        return keel::format("[{} {}] ({} nnz)", formatDimsString(d), formatValueClassName(val), sparseNnz(val));
     }
     if (val.isObject()) {
         if (const TablePayload* tp = tablePayloadConst(val)) {
