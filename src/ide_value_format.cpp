@@ -23,9 +23,9 @@ namespace {
     const SparseData* sp = SparseValueAccess::constData(val);
     if (!sp) return out;
 
-    const keel::usize nnz_stored = sp->isLogical
-        ? sp->l.nnz()
-        : (sp->isComplex ? sp->c.nnz() : sp->d.nnz());
+    const keel::usize nnz_stored = sp->isLogical()
+        ? sp->logicalMat().nnz()
+        : (sp->isComplex() ? sp->complexMat().nnz() : sp->doubleMat().nnz());
     if (inline_mode && nnz_stored > kInlineStatsMaxNumel) return out;
 
     const bool collect_order =
@@ -66,17 +66,17 @@ namespace {
         }
     };
 
-    if (sp->isLogical) {
-        for (keel::usize i = 0u; i < sp->l.values.size(); ++i) {
-            push_nz(sp->l.values[i] ? 1.0 : 0.0);
+    if (sp->isLogical()) {
+        for (keel::usize i = 0u; i < sp->logicalMat().values.size(); ++i) {
+            push_nz(sp->logicalMat().values[i] ? 1.0 : 0.0);
         }
-    } else if (sp->isComplex) {
-        for (keel::usize i = 0u; i < sp->c.values.size(); ++i) {
-            push_nz(keel::abs(sp->c.values[i]));
+    } else if (sp->isComplex()) {
+        for (keel::usize i = 0u; i < sp->complexMat().values.size(); ++i) {
+            push_nz(keel::abs(sp->complexMat().values[i]));
         }
     } else {
-        for (keel::usize i = 0u; i < sp->d.values.size(); ++i) {
-            push_nz(sp->d.values[i]);
+        for (keel::usize i = 0u; i < sp->doubleMat().values.size(); ++i) {
+            push_nz(sp->doubleMat().values[i]);
         }
     }
 
@@ -565,18 +565,18 @@ void formatTableTileCell(
                 }
                 return false;
             };
-            if (sp && sp->isLogical) {
+            if (sp && sp->isLogical()) {
                 keel::u8 lv = 0u;
-                keel::discard(lookupSparse(sp->l, lv));
+                keel::discard(lookupSparse(sp->logicalMat(), lv));
                 out_text = keel::String::from(lv ? "true" : "false");
-            } else if (sp && sp->isComplex) {
+            } else if (sp && sp->isComplex()) {
                 keel::c64 cv{0.0, 0.0};
-                keel::discard(lookupSparse(sp->c, cv));
+                keel::discard(lookupSparse(sp->complexMat(), cv));
                 if (keel::is_nan(cv.re) || keel::is_nan(cv.im)) out_flags |= kTileCellMissing;
                 out_text = formatComplexScalar(cv);
             } else if (sp) {
                 keel::f64 dv = 0.0;
-                keel::discard(lookupSparse(sp->d, dv));
+                keel::discard(lookupSparse(sp->doubleMat(), dv));
                 if (keel::is_nan(dv)) out_flags |= kTileCellMissing;
                 out_text = formatCompactDouble(dv);
             } else {

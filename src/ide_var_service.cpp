@@ -631,18 +631,18 @@ void handleGetVarTile(
                         }
                     }
                 };
-                if (sp->isLogical && resp.dtype == WireDType::Logical) {
+                if (sp->isLogical() && resp.dtype == WireDType::Logical) {
                     keel::u8* dst = resp.raw_bytes.data();
-                    scatterCsc(sp->l, [&](keel::usize out_idx, keel::u8 v) { dst[out_idx] = v ? 1u : 0u; });
-                } else if (sp->isComplex && resp.dtype == WireDType::Complex64) {
+                    scatterCsc(sp->logicalMat(), [&](keel::usize out_idx, keel::u8 v) { dst[out_idx] = v ? 1u : 0u; });
+                } else if (sp->isComplex() && resp.dtype == WireDType::Complex64) {
                     keel::c64* dst = reinterpret_cast<keel::c64*>(resp.raw_bytes.data());
-                    scatterCsc(sp->c, [&](keel::usize out_idx, keel::c64 v) { dst[out_idx] = v; });
+                    scatterCsc(sp->complexMat(), [&](keel::usize out_idx, keel::c64 v) { dst[out_idx] = v; });
                 } else if (sp->isSingle && resp.dtype == WireDType::Float32) {
                     keel::f32* dst = reinterpret_cast<keel::f32*>(resp.raw_bytes.data());
-                    scatterCsc(sp->d, [&](keel::usize out_idx, keel::f64 v) { dst[out_idx] = keel::as<keel::f32>(v); });
+                    scatterCsc(sp->doubleMat(), [&](keel::usize out_idx, keel::f64 v) { dst[out_idx] = keel::as<keel::f32>(v); });
                 } else if (resp.dtype == WireDType::Float64) {
                     keel::f64* dst = reinterpret_cast<keel::f64*>(resp.raw_bytes.data());
-                    scatterCsc(sp->d, [&](keel::usize out_idx, keel::f64 v) { dst[out_idx] = v; });
+                    scatterCsc(sp->doubleMat(), [&](keel::usize out_idx, keel::f64 v) { dst[out_idx] = v; });
                 }
             }
         } else if (val->type() == ValueType::COMPLEX_SINGLE) {
