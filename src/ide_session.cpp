@@ -29,6 +29,39 @@ namespace {
     return DebugAction::Continue;
 }
 
+void sendClearScreenEvent(keel::u32 eval_request_id, keel::ipc::IpcChannel& channel) {
+    StdoutChunkEvent evt;
+    evt.eval_request_id = eval_request_id;
+    evt.clear_screen = true;
+    auto f = encode_stdout_chunk(evt);
+    if (f.is_ok()) {
+        keel::discard(channel.send(f.value()));
+    }
+}
+
+struct ScopedEngineIoHooks {
+    Engine& engine;
+    Engine::OutputFunc prev_out;
+    Engine::ClearScreenFunc prev_clear;
+    bool pop_origin = false;
+
+    ScopedEngineIoHooks(Engine& eng, Engine::OutputFunc out_fn, Engine::ClearScreenFunc clear_fn)
+        : engine(eng)
+        , prev_out(eng.swapOutputFunc(keel::move(out_fn)))
+        , prev_clear(eng.swapClearScreenFunc(keel::move(clear_fn))) {}
+
+    ScopedEngineIoHooks(const ScopedEngineIoHooks&) = delete;
+    ScopedEngineIoHooks& operator=(const ScopedEngineIoHooks&) = delete;
+
+    ~ScopedEngineIoHooks() {
+        if (pop_origin) {
+            engine.popScriptOrigin();
+        }
+        engine.setClearScreenFunc(keel::move(prev_clear));
+        engine.setOutputFunc(keel::move(prev_out));
+    }
+};
+
 } // namespace
 
 struct IdeSession::ClientPeer {
@@ -351,6 +384,9 @@ void IdeSession::finishDebugTransition(
     bool emit_resp,
     keel::ipc::IpcChannel& channel
 ) {
+    if (debugSession_.takeClearScreen()) {
+        sendClearScreenEvent(0u, channel);
+    }
     const keel::String dbg_out = debugSession_.takeOutput();
     if (!dbg_out.empty()) {
         StdoutChunkEvent evt;
@@ -545,6 +581,9 @@ void IdeSession::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcChannel& 
 
     if (debugSession_.isActive() && !ereq.silent) {
         const keel::String dbg_out = debugSession_.eval(ereq.code.as_ref());
+        if (debugSession_.takeClearScreen()) {
+            sendClearScreenEvent(req.request_id, channel);
+        }
         if (!dbg_out.empty()) {
             StdoutChunkEvent evt;
             evt.eval_request_id = req.request_id;
@@ -569,37 +608,37 @@ void IdeSession::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcChannel& 
 
     const keel::String prev_cwd = engine_.cwd().clone();
 
-    Engine::OutputFunc prev_out = engine_.swapOutputFunc(
-        [&](keel::StringRef text) {
-            if (ereq.silent) return;
-            StdoutChunkEvent evt;
-            evt.eval_request_id = req.request_id;
-            if (text == "__CLEAR__\n" || text == "__CLEAR__") {
-                evt.clear_screen = true;
-            } else {
-                evt.text = keel::String::from(text);
-            }
-            auto f = encode_stdout_chunk(evt);
-            if (f.is_ok()) {
-                keel::discard(channel.send(f.value()));
-            }
-        }
-    );
-
     const bool has_origin = !ereq.script_dir.empty() || !ereq.script_file.empty();
-    if (has_origin) {
-        engine_.pushScriptOrigin("native", ereq.script_dir.as_ref(), ereq.script_file.as_ref());
-    }
+    Engine::EvalResult r;
+    {
+        ScopedEngineIoHooks io_hooks(
+            engine_,
+            [&](keel::StringRef text) {
+                if (ereq.silent) return;
+                StdoutChunkEvent evt;
+                evt.eval_request_id = req.request_id;
+                evt.text = keel::String::from(text);
+                auto f = encode_stdout_chunk(evt);
+                if (f.is_ok()) {
+                    keel::discard(channel.send(f.value()));
+                }
+            },
+            [&]() {
+                if (ereq.silent) return;
+                sendClearScreenEvent(req.request_id, channel);
+            }
+        );
 
-    engine_.clearCancel();
-    evalRunning_.store(true, keel::MemoryOrder::Release);
-    const Engine::EvalResult r = engine_.evalSafe(ereq.code.as_ref());
-    evalRunning_.store(false, keel::MemoryOrder::Release);
+        if (has_origin) {
+            engine_.pushScriptOrigin("native", ereq.script_dir.as_ref(), ereq.script_file.as_ref());
+            io_hooks.pop_origin = true;
+        }
 
-    if (has_origin) {
-        engine_.popScriptOrigin();
+        engine_.clearCancel();
+        evalRunning_.store(true, keel::MemoryOrder::Release);
+        r = engine_.evalSafe(ereq.code.as_ref());
+        evalRunning_.store(false, keel::MemoryOrder::Release);
     }
-    engine_.setOutputFunc(keel::move(prev_out));
 
     const bool was_cancelled = engine_.isCancelRequested();
     engine_.clearCancel();
@@ -757,14 +796,14 @@ bool IdeSession::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel
                     resp.error_msg = keel::move(err);
                 } else if (debugSession_.isActive()) {
                     const keel::String dbg_out = debugSession_.eval(stmt.as_ref());
+                    keel::discard(debugSession_.takeClearScreen());
                     if (dbg_out.as_ref().starts_with("Error:")) {
                         resp.ok = false;
                         resp.error_msg = dbg_out.clone();
                     }
                 } else {
-                    Engine::OutputFunc prev_out = engine_.swapOutputFunc([](keel::StringRef) {});
+                    ScopedEngineIoHooks io_hooks(engine_, [](keel::StringRef) {}, []() {});
                     const Engine::EvalResult er = engine_.evalSafe(stmt.as_ref());
-                    engine_.setOutputFunc(keel::move(prev_out));
                     if (!er.ok) {
                         resp.ok = false;
                         resp.error_msg = er.errorMessage.clone();

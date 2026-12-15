@@ -1134,3 +1134,205 @@ TEST(IdeSessionTest, ComplexAndSparseDisplayClassNames)
     (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
     thr.value().join();
 }
+
+TEST(IdeSessionTest, ClcEmitsClearScreenInEvalAndDebug)
+{
+    keel::ipc::ChannelOptions opts{};
+    opts.magic = kIdeMagic;
+    auto pair = keel::ipc::IpcChannel::create_pair(opts);
+    ASSERT_TRUE(pair.is_ok());
+
+    keel::ipc::IpcChannel client = keel::move(pair.value().first);
+    keel::ipc::IpcChannel server = keel::move(pair.value().second);
+
+    IdeSession session;
+    auto thr = keel::Thread::spawn([&]() {
+        (void)session.runBlocking(server);
+    }, "ide-clc-test");
+    ASSERT_TRUE(thr.is_ok());
+
+    keel::u32 req_id = 1u;
+
+    // 1. Standalone `clc` emits a clear_screen StdoutChunkEvt
+    {
+        const keel::u32 id = req_id++;
+        EvalRequest ereq;
+        ereq.code = keel::String::from("clc");
+        ASSERT_TRUE(client.send(encode_eval_req(id, ereq).value()).is_ok());
+        auto msg = waitForResponse(client, id, IdeMsgType::EvalResp);
+        auto er = decode_eval_resp(msg.reply.bytes());
+        ASSERT_TRUE(er.is_ok());
+        EXPECT_TRUE(er.value().ok);
+        ASSERT_EQ(msg.stdouts.size(), 1u);
+        EXPECT_TRUE(msg.stdouts[0u].clear_screen);
+        EXPECT_TRUE(msg.stdouts[0u].text.empty());
+        EXPECT_EQ(msg.stdouts[0u].eval_request_id, id);
+    }
+
+    // 2. Chronological stream order: `disp('old'); clc; disp('new')`
+    {
+        const keel::u32 id = req_id++;
+        EvalRequest ereq;
+        ereq.code = keel::String::from("disp('old'); clc; disp('new');");
+        ASSERT_TRUE(client.send(encode_eval_req(id, ereq).value()).is_ok());
+        auto msg = waitForResponse(client, id, IdeMsgType::EvalResp);
+        auto er = decode_eval_resp(msg.reply.bytes());
+        ASSERT_TRUE(er.is_ok());
+        EXPECT_TRUE(er.value().ok);
+
+        keel::usize old_idx = keel::kInvalidIndex;
+        keel::usize clr_idx = keel::kInvalidIndex;
+        keel::usize new_idx = keel::kInvalidIndex;
+        for (keel::usize i = 0u; i < msg.stdouts.size(); ++i) {
+            if (msg.stdouts[i].clear_screen) {
+                clr_idx = i;
+            } else if (msg.stdouts[i].text.as_ref().find("old") != keel::kInvalidIndex) {
+                old_idx = i;
+            } else if (msg.stdouts[i].text.as_ref().find("new") != keel::kInvalidIndex) {
+                new_idx = i;
+            }
+        }
+        ASSERT_NE(old_idx, keel::kInvalidIndex);
+        ASSERT_NE(clr_idx, keel::kInvalidIndex);
+        ASSERT_NE(new_idx, keel::kInvalidIndex);
+        EXPECT_LT(old_idx, clr_idx);
+        EXPECT_LT(clr_idx, new_idx);
+    }
+
+    // 3. `home` alias also clears screen
+    {
+        const keel::u32 id = req_id++;
+        EvalRequest ereq;
+        ereq.code = keel::String::from("home");
+        ASSERT_TRUE(client.send(encode_eval_req(id, ereq).value()).is_ok());
+        auto msg = waitForResponse(client, id, IdeMsgType::EvalResp);
+        auto er = decode_eval_resp(msg.reply.bytes());
+        ASSERT_TRUE(er.is_ok());
+        EXPECT_TRUE(er.value().ok);
+        ASSERT_EQ(msg.stdouts.size(), 1u);
+        EXPECT_TRUE(msg.stdouts[0u].clear_screen);
+    }
+
+    // 4. Silent `clc` emits nothing
+    {
+        const keel::u32 id = req_id++;
+        EvalRequest ereq;
+        ereq.code = keel::String::from("clc");
+        ereq.silent = true;
+        ASSERT_TRUE(client.send(encode_eval_req(id, ereq).value()).is_ok());
+        auto msg = waitForResponse(client, id, IdeMsgType::EvalResp);
+        auto er = decode_eval_resp(msg.reply.bytes());
+        ASSERT_TRUE(er.is_ok());
+        EXPECT_TRUE(er.value().ok);
+        EXPECT_TRUE(msg.stdouts.empty());
+    }
+
+    // 4b. `evalc('disp(1); clc; disp(2);')` MUST NOT emit clear_screen or leak stdout
+    {
+        const keel::u32 id = req_id++;
+        EvalRequest ereq;
+        ereq.code = keel::String::from("evalc_cap = evalc('disp(11); clc; disp(22);');");
+        ASSERT_TRUE(client.send(encode_eval_req(id, ereq).value()).is_ok());
+        auto msg = waitForResponse(client, id, IdeMsgType::EvalResp);
+        auto er = decode_eval_resp(msg.reply.bytes());
+        ASSERT_TRUE(er.is_ok());
+        EXPECT_TRUE(er.value().ok);
+        EXPECT_TRUE(msg.stdouts.empty());
+        ASSERT_TRUE(msg.workspace.has_value());
+        const auto* cap = findVar(*msg.workspace, "evalc_cap");
+        ASSERT_NE(cap, nullptr);
+        EXPECT_NE(cap->preview.as_ref().find("11"), keel::kInvalidIndex);
+        EXPECT_NE(cap->preview.as_ref().find("22"), keel::kInvalidIndex);
+    }
+
+    // 5. DebugSession: script `clc` before breakpoint, paused `K>>` `clc`, and suppressed watch `clc`
+    {
+        const char* dbg_script =
+            "disp('before_dbg_clc');\n"
+            "clc;\n"
+            "disp('after_dbg_clc');\n"
+            "x_dbg = 42;\n"
+            "y_dbg = x_dbg + 1;\n";
+
+        DebugStartRequest dreq;
+        dreq.code = keel::String::from(dbg_script);
+        dreq.breakpoints.push_back(4u);
+        dreq.watches.push_back(keel::String::from("clc"));
+        ASSERT_TRUE(client.send(encode_debug_start_req(req_id, dreq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::DebugStateResp);
+        auto dr = decode_debug_state_resp(msg.reply.bytes());
+        ASSERT_TRUE(dr.is_ok());
+        EXPECT_TRUE(dr.value().paused);
+        EXPECT_EQ(dr.value().line, 4u);
+
+        // Expect clear_screen BEFORE "after_dbg_clc", and NO "before_dbg_clc"
+        keel::usize clr_idx = keel::kInvalidIndex;
+        keel::usize after_idx = keel::kInvalidIndex;
+        for (keel::usize i = 0u; i < msg.stdouts.size(); ++i) {
+            if (msg.stdouts[i].clear_screen) {
+                clr_idx = i;
+            }
+            EXPECT_EQ(msg.stdouts[i].text.as_ref().find("before_dbg_clc"), keel::kInvalidIndex);
+            if (msg.stdouts[i].text.as_ref().find("after_dbg_clc") != keel::kInvalidIndex) {
+                after_idx = i;
+            }
+        }
+        ASSERT_NE(clr_idx, keel::kInvalidIndex);
+        ASSERT_NE(after_idx, keel::kInvalidIndex);
+        EXPECT_LT(clr_idx, after_idx);
+
+        // Paused K>> `disp('drop_k'); clc; disp('keep_k')` emits clear_screen then "keep_k"
+        {
+            const keel::u32 eid = req_id++;
+            EvalRequest kreq;
+            kreq.code = keel::String::from("disp('drop_k'); clc; disp('keep_k');");
+            ASSERT_TRUE(client.send(encode_eval_req(eid, kreq).value()).is_ok());
+            auto emsg = waitForResponse(client, eid, IdeMsgType::EvalResp);
+            auto er = decode_eval_resp(emsg.reply.bytes());
+            ASSERT_TRUE(er.is_ok());
+            EXPECT_TRUE(er.value().ok);
+
+            keel::usize k_clr = keel::kInvalidIndex;
+            keel::usize k_keep = keel::kInvalidIndex;
+            for (keel::usize i = 0u; i < emsg.stdouts.size(); ++i) {
+                if (emsg.stdouts[i].clear_screen) k_clr = i;
+                EXPECT_EQ(emsg.stdouts[i].text.as_ref().find("drop_k"), keel::kInvalidIndex);
+                if (emsg.stdouts[i].text.as_ref().find("keep_k") != keel::kInvalidIndex) k_keep = i;
+            }
+            ASSERT_NE(k_clr, keel::kInvalidIndex);
+            ASSERT_NE(k_keep, keel::kInvalidIndex);
+            EXPECT_LT(k_clr, k_keep);
+        }
+
+        // StepOver line 4 -> line 5 with watch `"clc"` still active: MUST NOT emit clear_screen!
+        {
+            DebugStepRequest sreq;
+            sreq.action = WireDebugAction::StepOver;
+            sreq.watches.push_back(keel::String::from("clc"));
+            ASSERT_TRUE(client.send(encode_debug_step_req(req_id, sreq).value()).is_ok());
+            auto smsg = waitForResponse(client, req_id++, IdeMsgType::DebugStateResp);
+            auto sdr = decode_debug_state_resp(smsg.reply.bytes());
+            ASSERT_TRUE(sdr.is_ok());
+            EXPECT_TRUE(sdr.value().paused);
+            EXPECT_EQ(sdr.value().line, 5u);
+            for (keel::usize i = 0u; i < smsg.stdouts.size(); ++i) {
+                EXPECT_FALSE(smsg.stdouts[i].clear_screen);
+            }
+        }
+
+        // Continue to completion
+        {
+            DebugStepRequest sreq;
+            sreq.action = WireDebugAction::Continue;
+            ASSERT_TRUE(client.send(encode_debug_step_req(req_id, sreq).value()).is_ok());
+            auto cmsg = waitForResponse(client, req_id++, IdeMsgType::DebugStateResp);
+            auto cdr = decode_debug_state_resp(cmsg.reply.bytes());
+            ASSERT_TRUE(cdr.is_ok());
+            EXPECT_FALSE(cdr.value().paused);
+        }
+    }
+
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::ShutdownReq), req_id).is_ok());
+    (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
+    thr.value().join();
+}
