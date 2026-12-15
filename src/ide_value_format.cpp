@@ -8,6 +8,8 @@
 #include <numkit/value/sparse_ops.hpp>
 #include <numkit/value/table_payload.hpp>
 #include <numkit/value/fn_handle.hpp>
+#include <numkit/value/cell_ops.hpp>
+#include <numkit/value/string_ops.hpp>
 
 namespace numkit::ide {
 
@@ -378,8 +380,8 @@ keel::String buildValuePreview(const Value& val) {
         if (isIntegerType(vt)) return formatIntegerAt(val, 0u);
         if (vt == ValueType::CHAR) return keel::format("'{}'", val.toString());
         if (vt == ValueType::STRING) {
-            if (val.stringIsMissing(0u)) return keel::String::from("<missing>");
-            const keel::StringRef sr = val.stringElemRef(0u);
+            if (strings::isMissing(val, 0u)) return keel::String::from("<missing>");
+            const keel::StringRef sr = strings::elemRef(val, 0u);
             if (sr.size() <= 64u) return keel::format("\"{}\"", sr);
             return keel::format("\"{}...\"", truncateUtf8Bytes(sr, 61u));
         }
@@ -486,14 +488,14 @@ void formatTableTileCell(
             out_flags = kTileCellDrillable;
             return;
         }
-        const Value& el = col.cellAt(row);
+        const Value& el = cells::at(col, row);
         out_text = buildValuePreview(el);
         const bool simple_text =
             (el.isChar() && el.dims().rows() <= 1u && el.numel() <= 256u) ||
             (el.isString() && el.numel() == 1u);
         const bool simple_scalar = el.isScalar() && (el.isNumeric() || el.isLogical());
         const bool is_missing_val =
-            (el.isString() && el.numel() == 1u && el.stringIsMissing(0u)) ||
+            (el.isString() && el.numel() == 1u && strings::isMissing(el, 0u)) ||
             (el.isScalar() && (el.type() == ValueType::DOUBLE || el.type() == ValueType::SINGLE) &&
              keel::is_nan(el.toScalar()));
         if (is_missing_val) {
@@ -509,11 +511,11 @@ void formatTableTileCell(
 
     if (col.isString()) {
         if (nc == 1u) {
-            if (col.stringIsMissing(row)) {
+            if (strings::isMissing(col, row)) {
                 out_text = keel::String::from("<missing>");
                 out_flags = kTileCellMissing | (is_time_col ? 0u : kTileCellEditable);
             } else {
-                const keel::StringRef sr = col.stringElemRef(row);
+                const keel::StringRef sr = strings::elemRef(col, row);
                 out_text = (sr.size() <= 256u)
                     ? keel::String::from(sr)
                     : keel::format("{}...", truncateUtf8Bytes(sr, 253u));

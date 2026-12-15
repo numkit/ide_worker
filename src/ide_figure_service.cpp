@@ -14,6 +14,8 @@
 #include <numkit/graphics/figure_render.hpp>
 #include <numkit/graphics/figure_render_state.hpp>
 #include <numkit/graphics/graphics_scene.hpp>
+#include <numkit/value/cell_ops.hpp>
+#include <numkit/value/string_ops.hpp>
 
 namespace numkit::ide {
 
@@ -169,13 +171,13 @@ struct FastVecReader {
     if (v.isCell()) {
         out.reserve(v.numel());
         for (keel::usize i = 0u; i < v.numel(); ++i) {
-            out.push_back(safeValueToString(v.cellAt(i)));
+            out.push_back(safeValueToString(cells::at(v, i)));
         }
     } else if (v.isText()) {
         if (v.isString() && v.numel() > 1u) {
             out.reserve(v.numel());
             for (keel::usize i = 0u; i < v.numel(); ++i) {
-                out.push_back(keel::String::from(v.stringElemRef(i)));
+                out.push_back(keel::String::from(strings::elemRef(v, i)));
             }
         } else {
             out.push_back(safeValueToString(v));

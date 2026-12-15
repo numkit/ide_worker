@@ -12,6 +12,8 @@
 #include <numkit/value/sparse_ops.hpp>
 #include <numkit/value/table_payload.hpp>
 #include <numkit/value/subscripts.hpp>
+#include <numkit/value/cell_ops.hpp>
+#include <numkit/value/string_ops.hpp>
 
 #include <exception>
 
@@ -221,7 +223,7 @@ const Value* resolveValuePath(
                 err_out = keel::String::from("Cell element index out of range");
                 return nullptr;
             }
-            cur = &cur->cellAt(keel::as<keel::usize>(st.index));
+            cur = &cells::at(*cur, keel::as<keel::usize>(st.index));
         } else {
             err_out = keel::String::from("Invalid path step kind");
             return nullptr;
@@ -299,7 +301,7 @@ bool mutateStructAtPath(
             err_out = keel::String::from("Cell element index out of range");
             return false;
         }
-        return mutateStructAtPath(cur.cellAt(keel::as<keel::usize>(st.index)), path, depth + 1u, req, err_out);
+        return mutateStructAtPath(cells::atMut(cur, keel::as<keel::usize>(st.index)), path, depth + 1u, req, err_out);
     }
     err_out = keel::String::from("Invalid path step kind");
     return false;
@@ -700,10 +702,10 @@ void handleGetVarTile(
                 const keel::usize idx = col_off + r * row_stride;
                 if (val->isString()) {
                     resp.string_cells.push_back(
-                        val->stringIsMissing(idx) ? keel::String::from("<missing>") : val->stringElem(idx)
+                        strings::isMissing(*val, idx) ? keel::String::from("<missing>") : strings::elem(*val, idx)
                     );
                 } else if (val->isCell()) {
-                    resp.string_cells.push_back(buildValuePreview(val->cellAt(idx)));
+                    resp.string_cells.push_back(buildValuePreview(cells::at(*val, idx)));
                 } else if (val->isStruct()) {
                     resp.string_cells.push_back(formatStructElemSummary(*val, idx, struct_fields.as_ref()));
                 } else if (val->isObject()) {
@@ -832,7 +834,7 @@ void handleInspectPath(
             const keel::usize r = (rows > 0u) ? (i % rows) : 0u;
             const keel::usize c = (rows > 0u) ? (i / rows) : 0u;
             const keel::String lbl = keel::format("{{{},{}}}", r + 1u, c + 1u);
-            const Value& elem = val->cellAt(page_off + i);
+            const Value& elem = cells::at(*val, page_off + i);
             const keel::usize n = elem.numel();
             const bool want_stats =
                 allow_cell_stats && (n > 0u && n <= kInlineStatsMaxNumel && n <= stats_budget);
