@@ -7,6 +7,7 @@
 #include <numkit/value/object.hpp>
 #include <numkit/value/sparse_ops.hpp>
 #include <numkit/value/table_payload.hpp>
+#include <numkit/value/fn_handle.hpp>
 
 namespace numkit::ide {
 
@@ -296,14 +297,14 @@ keel::StringRef truncateUtf8Bytes(keel::StringRef s, keel::usize max_bytes) noex
 }
 
 keel::String formatFuncHandlePreview(const Value& val) {
-    const keel::StringRef src = val.funcHandleSourceRef();
+    const keel::StringRef src = fn_handle::sourceRef(val);
     if (!src.empty()) {
         if (src.size() <= 64u) {
             return keel::String::from(src);
         }
         return keel::format("{}...", truncateUtf8Bytes(src, 61u));
     }
-    const keel::StringRef fn = val.funcHandleNameRef();
+    const keel::StringRef fn = fn_handle::nameRef(val);
     if (!fn.empty()) {
         return keel::format("@{}", fn);
     }
@@ -311,10 +312,10 @@ keel::String formatFuncHandlePreview(const Value& val) {
 }
 
 keel::String formatObjectElemDisplay(const Value& val, keel::usize idx) {
-    if (!val.isObject() || idx >= val.objectCount()) {
+    if (!val.isObject() || idx >= objects::count(val)) {
         return {};
     }
-    const ObjectState* st = val.objectStateAt(idx);
+    const ObjectState* st = objects::stateAt(val, idx);
     if (!st || st->deleted || !st->native) {
         return {};
     }
@@ -326,7 +327,7 @@ keel::String formatValueClassName(const Value& val) {
         return keel::String::from(tp->isTimetable ? "timetable" : "table");
     }
     if (val.isObject()) {
-        keel::String cls = val.objectClassName();
+        keel::String cls = objects::className(val);
         if (cls.empty()) {
             return keel::String::from("object");
         }
@@ -682,12 +683,12 @@ void formatTableTileCell(
                     ? keel::move(disp)
                     : keel::format("{}...", truncateUtf8Bytes(disp.as_ref(), 253u));
             } else {
-                out_text = keel::format("<{}>", col.objectClassNameRef());
+                out_text = keel::format("<{}>", objects::classNameRef(col));
             }
             out_flags |= kTileCellDrillable;
             return;
         }
-        out_text = keel::format("[1x{} {}]", nc, col.objectClassNameRef());
+        out_text = keel::format("[1x{} {}]", nc, objects::classNameRef(col));
         out_flags = kTileCellDrillable;
         return;
     }
