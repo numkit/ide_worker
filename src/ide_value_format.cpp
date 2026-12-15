@@ -439,7 +439,7 @@ keel::String formatStructElemSummary(
     if (order.empty() || elem_idx >= val.numel()) {
         return keel::String::from("[1x1 struct]");
     }
-    const auto& fmap = val.isStructArray() ? val.structArrayElem(elem_idx) : val.structFields();
+    const auto& fmap = structs::isArray(val) ? structs::arrayElem(val, elem_idx) : structs::fields(val);
     constexpr keel::usize kMaxSummaryFields = 3u;
     constexpr keel::usize kMaxSummaryBytes = 64u;
     keel::String out;
@@ -697,7 +697,7 @@ void formatTableTileCell(
 
     if (col.isStruct()) {
         if (nc == 1u) {
-            const keel::Array<keel::String> fields = col.fieldNamesInOrder();
+            const keel::Array<keel::String> fields = structs::fieldNamesInOrder(col);
             out_text = formatStructElemSummary(col, row, fields.as_ref());
         } else {
             out_text = keel::format("[1x{} struct]", nc);

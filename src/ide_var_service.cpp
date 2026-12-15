@@ -27,20 +27,20 @@ namespace {
     keel::StringRef new_name
 ) {
     const Dims& d = src.dims();
-    const bool is_arr = src.isStructArray();
+    const bool is_arr = structs::isArray(src);
     Value dst = is_arr
-        ? Value::structArray(d.rows(), d.cols())
-        : Value::structure();
+        ? structs::createArray(d.rows(), d.cols())
+        : structs::create();
 
-    const keel::Array<keel::String> order = src.fieldNamesInOrder();
+    const keel::Array<keel::String> order = structs::fieldNamesInOrder(src);
     const keel::usize n = src.numel();
     for (keel::usize e = 0u; e < n; ++e) {
-        const auto& fmap = is_arr ? src.structArrayElem(e) : src.structFields();
+        const auto& fmap = is_arr ? structs::arrayElem(src, e) : structs::fields(src);
         for (keel::usize f = 0u; f < order.size(); ++f) {
             const keel::StringRef src_field = order[f].as_ref();
             const keel::StringRef dst_field = (src_field == old_name) ? new_name : src_field;
             if (const Value* fv = fmap.get(src_field)) {
-                dst.setField(e, dst_field, *fv);
+                structs::setField(dst, e, dst_field, *fv);
             }
         }
     }
@@ -59,23 +59,23 @@ bool mutateStructNode(Value& target, const MutateVarRequest& req, keel::String& 
             err_out = keel::String::from("Invalid field identifier");
             return false;
         }
-        if (target.hasField(req.new_name.as_ref())) {
+        if (structs::hasField(target, req.new_name.as_ref())) {
             err_out = keel::format("Field '{}' already exists", req.new_name);
             return false;
         }
-        target.setFieldAll(req.new_name.as_ref(), Value::Empty);
+        structs::setFieldAll(target, req.new_name.as_ref(), Value::Empty);
         return true;
     }
     case MutateKind::StructDeleteField: {
-        if (!target.hasField(req.target_name.as_ref())) {
+        if (!structs::hasField(target, req.target_name.as_ref())) {
             err_out = keel::format("Field '{}' not found", req.target_name);
             return false;
         }
-        target.removeField(req.target_name.as_ref());
+        structs::removeField(target, req.target_name.as_ref());
         return true;
     }
     case MutateKind::StructDuplicateField: {
-        if (!target.hasField(req.target_name.as_ref())) {
+        if (!structs::hasField(target, req.target_name.as_ref())) {
             err_out = keel::format("Field '{}' not found", req.target_name);
             return false;
         }
@@ -83,22 +83,22 @@ bool mutateStructNode(Value& target, const MutateVarRequest& req, keel::String& 
             err_out = keel::String::from("Invalid target field identifier");
             return false;
         }
-        if (target.hasField(req.new_name.as_ref())) {
+        if (structs::hasField(target, req.new_name.as_ref())) {
             err_out = keel::format("Field '{}' already exists", req.new_name);
             return false;
         }
-        const bool is_arr = target.isStructArray();
+        const bool is_arr = structs::isArray(target);
         const keel::usize n = target.numel();
         for (keel::usize e = 0u; e < n; ++e) {
             const Value* src_val = is_arr
-                ? target.structArrayElem(e).get(req.target_name.as_ref())
-                : target.structFields().get(req.target_name.as_ref());
-            target.setField(e, req.new_name.as_ref(), src_val ? *src_val : Value::Empty);
+                ? structs::arrayElem(target, e).get(req.target_name.as_ref())
+                : structs::fields(target).get(req.target_name.as_ref());
+            structs::setField(target, e, req.new_name.as_ref(), src_val ? *src_val : Value::Empty);
         }
         return true;
     }
     case MutateKind::StructRenameField: {
-        if (!target.hasField(req.target_name.as_ref())) {
+        if (!structs::hasField(target, req.target_name.as_ref())) {
             err_out = keel::format("Field '{}' not found", req.target_name);
             return false;
         }
@@ -109,7 +109,7 @@ bool mutateStructNode(Value& target, const MutateVarRequest& req, keel::String& 
         if (req.target_name == req.new_name) {
             return true;
         }
-        if (target.hasField(req.new_name.as_ref())) {
+        if (structs::hasField(target, req.new_name.as_ref())) {
             err_out = keel::format("Field '{}' already exists", req.new_name);
             return false;
         }
@@ -193,14 +193,14 @@ const Value* resolveValuePath(
                 err_out = keel::String::from("Path step '.field' requires a struct");
                 return nullptr;
             }
-            if (!cur->isStructArray()) {
-                if (!cur->hasField(st.field_name.as_ref())) {
+            if (!structs::isArray(*cur)) {
+                if (!structs::hasField(*cur, st.field_name.as_ref())) {
                     err_out = keel::format("Field '{}' not found", st.field_name);
                     return nullptr;
                 }
-                cur = &cur->field(st.field_name.as_ref());
+                cur = &structs::field(*cur, st.field_name.as_ref());
             } else if (cur->numel() == 1u) {
-                const auto& fmap = cur->structArrayElem(0u);
+                const auto& fmap = structs::arrayElem(*cur, 0u);
                 const Value* fv = fmap.get(st.field_name.as_ref());
                 if (!fv) {
                     err_out = keel::format("Field '{}' not found", st.field_name);
@@ -262,15 +262,15 @@ bool mutateStructAtPath(
             err_out = keel::String::from("Path step '.field' requires a struct");
             return false;
         }
-        if (!cur.isStructArray()) {
-            if (!cur.hasField(st.field_name.as_ref())) {
+        if (!structs::isArray(cur)) {
+            if (!structs::hasField(cur, st.field_name.as_ref())) {
                 err_out = keel::format("Field '{}' not found", st.field_name);
                 return false;
             }
-            return mutateStructAtPath(cur.field(st.field_name.as_ref()), path, depth + 1u, req, err_out);
+            return mutateStructAtPath(structs::fieldMut(cur, st.field_name.as_ref()), path, depth + 1u, req, err_out);
         }
         if (cur.numel() == 1u) {
-            auto& fmap = cur.structArrayElem(0u);
+            auto& fmap = structs::arrayElemMut(cur, 0u);
             Value* fv = fmap.get(st.field_name.as_ref());
             if (!fv) {
                 err_out = keel::format("Field '{}' not found", st.field_name);
@@ -290,9 +290,9 @@ bool mutateStructAtPath(
         if (!mutateStructAtPath(elem, path, depth + 1u, req, err_out)) {
             return false;
         }
-        const keel::Array<keel::String> order = elem.fieldNamesInOrder();
+        const keel::Array<keel::String> order = structs::fieldNamesInOrder(elem);
         for (keel::usize f = 0u; f < order.size(); ++f) {
-            cur.setField(keel::as<keel::usize>(st.index), order[f].as_ref(), elem.field(order[f].as_ref()));
+            structs::setField(cur, keel::as<keel::usize>(st.index), order[f].as_ref(), structs::field(elem, order[f].as_ref()));
         }
         return true;
     }
@@ -693,7 +693,7 @@ void handleGetVarTile(
         }
     } else {
         const keel::Array<keel::String> struct_fields = val->isStruct()
-            ? val->fieldNamesInOrder()
+            ? structs::fieldNamesInOrder(*val)
             : keel::Array<keel::String>{};
         resp.string_cells.reserve(tr * tc);
         for (keel::usize c = 0u; c < tc; ++c) {
@@ -752,16 +752,16 @@ void handleInspectPath(
 
     const Dims& d = val->dims();
     if (val->isStruct()) {
-        const keel::Array<keel::String> order = val->fieldNamesInOrder();
+        const keel::Array<keel::String> order = structs::fieldNamesInOrder(*val);
         resp.fields.reserve(order.size());
         for (keel::usize f = 0u; f < order.size(); ++f) {
             resp.fields.push_back(order[f].clone());
         }
-        const bool is_arr = val->isStructArray();
+        const bool is_arr = structs::isArray(*val);
         const keel::usize n_elems = val->numel();
         if (!is_arr && n_elems == 1u) {
             resp.node_kind = InspectNodeKind::StructScalar;
-            const auto& fmap = val->structFields();
+            const auto& fmap = structs::fields(*val);
             resp.children.reserve(order.size());
             const bool allow_struct_stats =
                 (ireq.stats_target == InspectStatsTarget::StructOnly ||
@@ -796,7 +796,7 @@ void handleInspectPath(
             resp.truncated = emit_elems < n_elems;
             resp.children.reserve(emit_elems * n_fields);
             for (keel::usize e = 0u; e < emit_elems; ++e) {
-                const auto& fmap = is_arr ? val->structArrayElem(e) : val->structFields();
+                const auto& fmap = is_arr ? structs::arrayElem(*val, e) : structs::fields(*val);
                 for (keel::usize f = 0u; f < n_fields; ++f) {
                     if (const Value* fv = fmap.get(order[f].as_ref())) {
                         resp.children.push_back(buildVarEntry(order[f].as_ref(), *fv, VarStatsScope::None));
