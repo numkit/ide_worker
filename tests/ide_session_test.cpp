@@ -13,6 +13,8 @@
 
 using namespace numkit::ide;
 
+static_assert(sizeof(IdeSession) <= 48, "IdeSession must stay Pimpl-sealed");
+
 namespace {
 
 struct CollectedMessages {

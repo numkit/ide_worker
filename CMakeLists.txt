@@ -95,10 +95,18 @@ if(NOT TARGET keel::imagefile)
 endif()
 
 add_library(numkit_ide_worker STATIC
-    src/ide_value_format.cpp
-    src/ide_var_service.cpp
-    src/ide_session.cpp
-    src/ide_figure_service.cpp
+    src/session/ide_session.cpp
+    src/session/session_eval_debug.cpp
+    src/session/session_hub_runner.cpp
+    src/format/value_preview.cpp
+    src/format/value_stats.cpp
+    src/workspace/var_mutation.cpp
+    src/workspace/var_inspect_tile.cpp
+    src/figure/figure_decimate_1d.cpp
+    src/figure/figure_decimate_2d.cpp
+    src/figure/figure_project_axes.cpp
+    src/figure/figure_project_series.cpp
+    src/figure/figure_interact_export.cpp
 )
 add_library(numkit::ide_worker ALIAS numkit_ide_worker)
 

@@ -1,0 +1,163 @@
+#pragma once
+
+#include <numkit/ide/ide_session.hpp>
+
+#include <keel/array.h>
+#include <keel/atomic.h>
+#include <keel/ring.h>
+#include <keel/smart_ptr.h>
+#include <keel/string.h>
+#include <keel/sync.h>
+#include <keel/thread.h>
+#include <numkit/engine/debug_session.hpp>
+
+namespace numkit::ide {
+
+namespace detail {
+
+[[nodiscard]] inline DebugAction toEngineDebugAction(WireDebugAction a) noexcept {
+    switch (a) {
+    case WireDebugAction::Continue: return DebugAction::Continue;
+    case WireDebugAction::StepOver: return DebugAction::StepOver;
+    case WireDebugAction::StepInto: return DebugAction::StepInto;
+    case WireDebugAction::StepOut:  return DebugAction::StepOut;
+    case WireDebugAction::Stop:     return DebugAction::Stop;
+    }
+    return DebugAction::Continue;
+}
+
+inline void sendClearScreenEvent(keel::u32 eval_request_id, keel::ipc::IpcChannel& channel) {
+    StdoutChunkEvent evt;
+    evt.eval_request_id = eval_request_id;
+    evt.clear_screen = true;
+    auto f = encode_stdout_chunk(evt);
+    if (f.is_ok()) {
+        keel::discard(channel.send(f.value()));
+    }
+}
+
+struct ScopedEngineIoHooks {
+    Engine& engine;
+    Engine::OutputFunc prev_out;
+    Engine::ClearScreenFunc prev_clear;
+    bool pop_origin = false;
+
+    ScopedEngineIoHooks(Engine& eng, Engine::OutputFunc out_fn, Engine::ClearScreenFunc clear_fn)
+        : engine(eng)
+        , prev_out(eng.swapOutputFunc(keel::move(out_fn)))
+        , prev_clear(eng.swapClearScreenFunc(keel::move(clear_fn))) {}
+
+    ScopedEngineIoHooks(const ScopedEngineIoHooks&) = delete;
+    ScopedEngineIoHooks& operator=(const ScopedEngineIoHooks&) = delete;
+
+    ~ScopedEngineIoHooks() {
+        if (pop_origin) {
+            engine.popScriptOrigin();
+        }
+        engine.setClearScreenFunc(keel::move(prev_clear));
+        engine.setOutputFunc(keel::move(prev_out));
+    }
+};
+
+} // namespace detail
+
+struct ClientPeer {
+    keel::u64 id = 0u;
+    keel::ipc::IpcChannel channel{};
+    keel::Thread rx_thread{};
+    bool thread_started = false;
+    keel::Atomic<bool> done{false};
+};
+
+struct MultiClientHub {
+    struct QueuedRequest {
+        keel::ipc::Frame frame{};
+        keel::Arc<ClientPeer> peer{}; // nullptr = primary channel
+        bool cancelled = false;
+    };
+
+    keel::ipc::IpcChannel* primary = nullptr;
+    keel::Mutex queue_mutex{};
+    keel::CondVar queue_cv{};
+    keel::Ring<QueuedRequest> queue{};
+    bool stopping = false;
+
+    keel::Mutex clients_mutex{};
+    keel::Array<keel::Arc<ClientPeer>> peers{};
+    keel::u64 next_peer_id = 1u;
+
+    keel::ipc::IpcListener listener{};
+    keel::String endpoint{};
+    keel::Thread accept_thread{};
+    bool accept_started = false;
+
+    void reapDonePeers() {
+        keel::Array<keel::Arc<ClientPeer>> dead;
+        {
+            keel::LockGuard<keel::Mutex> lock(clients_mutex);
+            keel::usize i = 0u;
+            while (i < peers.size()) {
+                if (peers[i]->done.load(keel::MemoryOrder::Acquire)) {
+                    dead.push_back(keel::move(peers[i]));
+                    peers.swap_remove(i);
+                } else {
+                    ++i;
+                }
+            }
+        }
+        for (keel::usize i = 0u; i < dead.size(); ++i) {
+            dead[i]->channel.close();
+            if (dead[i]->thread_started) {
+                dead[i]->rx_thread.join();
+                dead[i]->thread_started = false;
+            }
+        }
+    }
+};
+
+struct IdeSession::Impl {
+    StandardEngine engine_;
+    DebugSession debugSession_;
+    DebugSession::Snapshot pausedSnap_{};
+    keel::String debugScriptDir_{};
+    keel::String debugScriptFile_{};
+    bool debugOriginPushed_ = false;
+    keel::u64 lastSceneGen_ = 0u;
+    VarStatsScope workspaceStatsScope_ = VarStatsScope::Full;
+    keel::Atomic<bool> evalRunning_{false};
+    MultiClientHub* activeHub_ = nullptr;
+
+    Impl();
+    ~Impl();
+
+    bool processFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel);
+    keel::i32 runBlocking(keel::ipc::IpcChannel& channel);
+
+    void handleEval(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel, bool preCancelled);
+    void handleDebugStart(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel);
+    void handleDebugStep(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel);
+    void handleDebugSelectFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel);
+    void handleOpenClientEndpoint(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel);
+    void finishDebugTransition(
+        keel::u32 req_id,
+        ExecStatus status,
+        bool emit_resp,
+        keel::ipc::IpcChannel& channel
+    );
+    void stopDebugIfActive();
+    void broadcastFrame(const keel::ipc::Frame& frame, keel::ipc::IpcChannel* exclude = nullptr);
+    void pushWorkspaceSnap(
+        keel::u32 req_id,
+        keel::ipc::IpcChannel& channel,
+        bool broadcast_others = false,
+        keel::Optional<VarStatsScope> scope_override = keel::kNullOpt
+    );
+    void pushFigureList(
+        keel::u32 req_id,
+        keel::ipc::IpcChannel& channel,
+        bool broadcast_others = false
+    );
+    void pushFigureListIfChanged(keel::ipc::IpcChannel& channel);
+};
+
+} // namespace numkit::ide
