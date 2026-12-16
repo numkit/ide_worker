@@ -359,8 +359,8 @@ void formatTableTileCell(
     }
 
     if (col.isChar()) {
-        const char* cd = col.data<char>();
-        if (!cd) {
+        const keel::ArrayRef<char> cd = col.span<char>();
+        if (cd.empty()) {
             out_text.clear();
             return;
         }

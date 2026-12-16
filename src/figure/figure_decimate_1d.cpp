@@ -73,7 +73,7 @@ namespace worker_detail {
 [[nodiscard]] keel::String propStr(
     const gfx::GraphicsScene& scene,
     gfx::NodeId id,
-    const char* prop,
+    keel::StringRef prop,
     keel::Allocator* mr
 ) {
     if (!scene.hasProperty(id, prop)) return {};
@@ -83,7 +83,7 @@ namespace worker_detail {
 [[nodiscard]] keel::f64 propScalar(
     const gfx::GraphicsScene& scene,
     gfx::NodeId id,
-    const char* prop,
+    keel::StringRef prop,
     keel::Allocator* mr,
     keel::f64 fallback
 ) {
@@ -129,7 +129,7 @@ namespace worker_detail {
 void parseColorProp(
     const gfx::GraphicsScene& scene,
     gfx::NodeId id,
-    const char* prop,
+    keel::StringRef prop,
     keel::Allocator* mr,
     WireRgb& out_rgb,
     WireColorMode& out_mode

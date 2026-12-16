@@ -90,13 +90,13 @@ struct FastVecReader {
 [[nodiscard]] keel::String propStr(
     const gfx::GraphicsScene& scene,
     gfx::NodeId id,
-    const char* prop,
+    keel::StringRef prop,
     keel::Allocator* mr
 );
 [[nodiscard]] keel::f64 propScalar(
     const gfx::GraphicsScene& scene,
     gfx::NodeId id,
-    const char* prop,
+    keel::StringRef prop,
     keel::Allocator* mr,
     keel::f64 fallback = keel::Limits<keel::f64>::quiet_nan()
 );
@@ -105,7 +105,7 @@ struct FastVecReader {
 void parseColorProp(
     const gfx::GraphicsScene& scene,
     gfx::NodeId id,
-    const char* prop,
+    keel::StringRef prop,
     keel::Allocator* mr,
     WireRgb& out_rgb,
     WireColorMode& out_mode

@@ -174,7 +174,7 @@ void projectStandardAxes(
     dst.font_italic = eqNoCase(propStr(scene, ax_id, "FontAngle", mr).as_ref(), "italic");
     dst.line_width = keel::as<keel::f32>(keel::max(0.5, propScalar(scene, ax_id, "LineWidth", mr, 0.75)));
 
-    auto readLim = [&](gfx::NodeId id, const char* prop, keel::f64& lo_out, keel::f64& hi_out) -> bool {
+    auto readLim = [&](gfx::NodeId id, keel::StringRef prop, keel::f64& lo_out, keel::f64& hi_out) -> bool {
         if (!scene.hasProperty(id, prop)) return false;
         const Value lv = scene.getProperty(id, prop, mr);
         if (!lv.isNumeric() || lv.numel() < 2u) return false;
