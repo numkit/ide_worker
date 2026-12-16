@@ -8,23 +8,23 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 include(FetchContent)
 
 if(NOT TARGET numkit)
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../numkit/CMakeLists.txt")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../engine/CMakeLists.txt")
         set(NUMKIT_BUILD_CLI OFF CACHE BOOL "" FORCE)
         set(NUMKIT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-        add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../numkit" _deps/numkit)
+        add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../engine" _deps/engine)
     else()
         FetchContent_Declare(
-            numkit_core
-            GIT_REPOSITORY https://github.com/numkit/numkit.git
+            numkit_engine
+            GIT_REPOSITORY https://github.com/numkit/engine.git
             GIT_TAG main
         )
-        FetchContent_MakeAvailable(numkit_core)
+        FetchContent_MakeAvailable(numkit_engine)
     endif()
 endif()
 
 if(NOT TARGET numkit_graphics)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../graphics/CMakeLists.txt")
-        add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../graphics" _deps/numkit_graphics)
+        add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../graphics" _deps/engine_graphics)
     else()
         FetchContent_Declare(
             numkit_graphics

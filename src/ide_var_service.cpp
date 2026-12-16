@@ -7,8 +7,8 @@
 #include <keel/math.h>
 #include <keel/memory.h>
 #include <keel/array.h>
-#include <numkit/core/lexer.hpp>
-#include <numkit/core/parser.hpp>
+#include <numkit/engine/lexer.hpp>
+#include <numkit/engine/parser.hpp>
 #include <numkit/value/error.hpp>
 #include <numkit/value/sparse_ops.hpp>
 #include <numkit/value/table_payload.hpp>

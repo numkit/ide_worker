@@ -4,8 +4,8 @@
 #include <keel/core.h>
 #include <keel/ipc.h>
 #include <keel/string.h>
-#include <numkit/core/debug_session.hpp>
-#include <numkit/core/engine.hpp>
+#include <numkit/engine/debug_session.hpp>
+#include <numkit/engine/engine.hpp>
 #include <numkit/ide/ide_protocol.hpp>
 
 namespace numkit::ide {

@@ -5,7 +5,7 @@
 #include <keel/memory.h>
 #include <keel/string.h>
 #include <numkit/bundle/standard_engine.hpp>
-#include <numkit/core/debug_session.hpp>
+#include <numkit/engine/debug_session.hpp>
 #include <numkit/ide/ide_protocol.hpp>
 
 namespace numkit::ide {
