@@ -66,7 +66,7 @@ if(NOT TARGET keel::ipc)
     FetchContent_Declare(
         keel_ipc
         GIT_REPOSITORY https://github.com/keelcpp/ipc.git
-        GIT_TAG        5488da3ec130bb8753355dd6e98a0d7bc5fbae7f
+        GIT_TAG        e68e48d50f91df2eaf151002b10cfc5642dd847f
     )
     FetchContent_MakeAvailable(keel_ipc)
 endif()
@@ -89,7 +89,7 @@ if(NOT TARGET keel::imagefile)
     FetchContent_Declare(
         keel_imagefile
         GIT_REPOSITORY https://github.com/keelcpp/imagefile.git
-        GIT_TAG        7c9d02c5b098a6e21dc2d05d49abcf243e82fe4c
+        GIT_TAG        f4db3f1bf8706300c9f9fe278de0bcc8db267cf7
     )
     FetchContent_MakeAvailable(keel_imagefile)
 endif()
