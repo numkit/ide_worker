@@ -1,8 +1,8 @@
 #include "session/session_state.hpp"
 
-#include "ide_figure_service.hpp"
-#include "ide_value_format.hpp"
-#include "ide_var_service.hpp"
+#include "figure/figure_service.hpp"
+#include "format/value_format.hpp"
+#include "workspace/var_service.hpp"
 
 #include <keel/exception.h>
 #include <keel/format.h>
@@ -285,7 +285,7 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
                         resp.error_msg = dbg_out.clone();
                     }
                 } else {
-                    detail::ScopedEngineIoHooks io_hooks(engine_, [](keel::StringRef) {}, []() {});
+                    worker_detail::ScopedEngineIoHooks io_hooks(engine_, [](keel::StringRef) {}, []() {});
                     const Engine::EvalResult er = engine_.evalSafe(stmt.as_ref());
                     if (!er.ok) {
                         resp.ok = false;

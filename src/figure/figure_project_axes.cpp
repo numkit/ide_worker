@@ -1,4 +1,4 @@
-#include "ide_figure_service.hpp"
+#include "figure/figure_service.hpp"
 
 #include <keel/algo.h>
 #include <keel/arena.h>
@@ -22,7 +22,7 @@
 
 namespace numkit::ide {
 
-namespace detail {
+namespace worker_detail {
 
 void projectHeatmapAxes(
     const gfx::GraphicsScene& scene,
@@ -483,7 +483,7 @@ void projectStandardAxes(
     }
 }
 
-} // namespace detail
+} // namespace worker_detail
 
 keel::u64 currentSceneGeneration(const StandardEngine& engine) noexcept {
     return numkit::gfx::scene(engine).generation();
@@ -511,14 +511,14 @@ FigureListResponse buildFigureListResponse(const StandardEngine& engine) {
         sum.number = (fig_num > 0) ? fig_num : keel::as<keel::i32>(resp.figures.size() + 1u);
         sum.generation = scene.nodeVersion(fid);
         sum.visible = !scene.hasProperty(fid, "Visible") ||
-                      !detail::eqNoCase(detail::propStr(scene, fid, "Visible", mr).as_ref(), "off");
+                      !worker_detail::eqNoCase(worker_detail::propStr(scene, fid, "Visible", mr).as_ref(), "off");
         sum.number_title = !scene.hasProperty(fid, "NumberTitle") ||
-                           !detail::eqNoCase(detail::propStr(scene, fid, "NumberTitle", mr).as_ref(), "off");
+                           !worker_detail::eqNoCase(worker_detail::propStr(scene, fid, "NumberTitle", mr).as_ref(), "off");
         if (scene.hasProperty(fid, "Name")) {
-            sum.name = detail::propStr(scene, fid, "Name", mr);
+            sum.name = worker_detail::propStr(scene, fid, "Name", mr);
         }
-        sum.display_title = detail::makeFigureDisplayTitle(sum.number, sum.number_title, sum.name.as_ref());
-        sum.axes_count = detail::countFigureAxes(scene, fid);
+        sum.display_title = worker_detail::makeFigureDisplayTitle(sum.number, sum.number_title, sum.name.as_ref());
+        sum.axes_count = worker_detail::countFigureAxes(scene, fid);
         resp.figures.push_back(keel::move(sum));
     }
 
@@ -581,20 +581,20 @@ FigureViewResponse buildFigureViewResponse(
         }
     }
     if (scene.hasProperty(fig_id, "Color")) {
-        keel::discard(detail::extractWireRgb(scene.getProperty(fig_id, "Color", mr), resp.bg_color));
+        keel::discard(worker_detail::extractWireRgb(scene.getProperty(fig_id, "Color", mr), resp.bg_color));
     }
     const bool num_title = !scene.hasProperty(fig_id, "NumberTitle") ||
-                           !detail::eqNoCase(detail::propStr(scene, fig_id, "NumberTitle", mr).as_ref(), "off");
+                           !worker_detail::eqNoCase(worker_detail::propStr(scene, fig_id, "NumberTitle", mr).as_ref(), "off");
     if (scene.hasProperty(fig_id, "Name")) {
-        resp.name = detail::propStr(scene, fig_id, "Name", mr);
+        resp.name = worker_detail::propStr(scene, fig_id, "Name", mr);
     }
-    resp.display_title = detail::makeFigureDisplayTitle(resp.fig_number, num_title, resp.name.as_ref());
+    resp.display_title = worker_detail::makeFigureDisplayTitle(resp.fig_number, num_title, resp.name.as_ref());
 
     if (const gfx::NodeId ftitle = scene.decorationId(fig_id, gfx::DecorationSlot::Title); ftitle != gfx::kInvalidNodeId) {
-        resp.super_title = detail::propStr(scene, ftitle, "String", mr);
+        resp.super_title = worker_detail::propStr(scene, ftitle, "String", mr);
         const keel::f64 fs = scene.fontSizeInPoints(ftitle, mr);
         if (keel::is_finite(fs) && fs > 0.0) resp.super_title_font_size = keel::as<keel::f32>(fs);
-        resp.super_title_bold = detail::eqNoCase(detail::propStr(scene, ftitle, "FontWeight", mr).as_ref(), "bold");
+        resp.super_title_bold = worker_detail::eqNoCase(worker_detail::propStr(scene, ftitle, "FontWeight", mr).as_ref(), "bold");
     }
 
     auto collectAxesNode = [&](gfx::NodeId cid) {
@@ -602,11 +602,11 @@ FigureViewResponse buildFigureViewResponse(
         const gfx::ClassId ccls = scene.classOf(cid);
         if (ccls == gfx::ClassId::Axes || ccls == gfx::ClassId::PolarAxes) {
             WireAxesData ax;
-            detail::projectStandardAxes(scene, cid, fig_id, req, mr, ax);
+            worker_detail::projectStandardAxes(scene, cid, fig_id, req, mr, ax);
             resp.axes.push_back(keel::move(ax));
         } else if (ccls == gfx::ClassId::HeatmapChart) {
             WireAxesData ax;
-            detail::projectHeatmapAxes(scene, cid, fig_id, mr, ax);
+            worker_detail::projectHeatmapAxes(scene, cid, fig_id, mr, ax);
             resp.axes.push_back(keel::move(ax));
         }
     };
@@ -623,7 +623,7 @@ FigureViewResponse buildFigureViewResponse(
         } else if (ch_cls == gfx::ClassId::TiledChartLayout) {
             if (resp.super_title.empty()) {
                 if (const gfx::NodeId ttitle = scene.decorationId(cid, gfx::DecorationSlot::Title); ttitle != gfx::kInvalidNodeId) {
-                    resp.super_title = detail::propStr(scene, ttitle, "String", mr);
+                    resp.super_title = worker_detail::propStr(scene, ttitle, "String", mr);
                 }
             }
             const keel::ArrayRef<gfx::NodeId> t_children = scene.childIds(cid);
@@ -631,7 +631,7 @@ FigureViewResponse buildFigureViewResponse(
                 collectAxesNode(t_children[j]);
             }
         } else if (ch_cls == gfx::ClassId::TextBox) {
-            if (detail::eqNoCase(detail::propStr(scene, cid, "Visible", mr).as_ref(), "off")) continue;
+            if (worker_detail::eqNoCase(worker_detail::propStr(scene, cid, "Visible", mr).as_ref(), "off")) continue;
             const Value pos = scene.getProperty(cid, "Position", mr);
             if (!pos.isNumeric() || pos.numel() < 4u) continue;
             keel::ArenaTemp scratch = keel::get_scratch(mr);
@@ -644,15 +644,15 @@ FigureViewResponse buildFigureViewResponse(
             an.x2 = an.x1 + pv[2u];
             an.y2 = an.y1 + pv[3u];
             if (scene.hasProperty(cid, "String")) {
-                an.text = detail::propStr(scene, cid, "String", mr);
+                an.text = worker_detail::propStr(scene, cid, "String", mr);
             }
             const keel::f64 afs = scene.fontSizeInPoints(cid, mr);
             if (keel::is_finite(afs) && afs > 0.0) an.font_size = keel::as<keel::f32>(afs);
             if (scene.hasProperty(cid, "EdgeColor")) {
-                keel::discard(detail::extractWireRgb(scene.getProperty(cid, "EdgeColor", mr), an.color));
+                keel::discard(worker_detail::extractWireRgb(scene.getProperty(cid, "EdgeColor", mr), an.color));
             }
             if (scene.hasProperty(cid, "BackgroundColor")) {
-                an.has_face_color = detail::extractWireRgb(scene.getProperty(cid, "BackgroundColor", mr), an.face_color);
+                an.has_face_color = worker_detail::extractWireRgb(scene.getProperty(cid, "BackgroundColor", mr), an.face_color);
             }
             resp.annotations.push_back(keel::move(an));
         }

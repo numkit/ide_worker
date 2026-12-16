@@ -1,8 +1,8 @@
 #include "session/session_state.hpp"
 
-#include "ide_figure_service.hpp"
-#include "ide_value_format.hpp"
-#include "ide_var_service.hpp"
+#include "figure/figure_service.hpp"
+#include "format/value_format.hpp"
+#include "workspace/var_service.hpp"
 
 #include <keel/exception.h>
 #include <keel/format.h>

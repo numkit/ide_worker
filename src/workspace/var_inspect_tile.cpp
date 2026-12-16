@@ -1,6 +1,6 @@
-#include "ide_var_service.hpp"
+#include "workspace/var_service.hpp"
 
-#include "ide_value_format.hpp"
+#include "format/value_format.hpp"
 
 #include <keel/algo.h>
 #include <keel/format.h>

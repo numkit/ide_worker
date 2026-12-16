@@ -1,4 +1,4 @@
-#include "ide_figure_service.hpp"
+#include "figure/figure_service.hpp"
 
 #include <keel/algo.h>
 #include <keel/arena.h>
@@ -22,7 +22,7 @@
 
 namespace numkit::ide {
 
-namespace detail {
+namespace worker_detail {
 
 void decimateScatter2D(
     const FastVecReader& xr,
@@ -423,6 +423,6 @@ void extractGrid2DDownsampled(
     return count;
 }
 
-} // namespace detail
+} // namespace worker_detail
 
 } // namespace numkit::ide

@@ -1,4 +1,4 @@
-#include "ide_figure_service.hpp"
+#include "figure/figure_service.hpp"
 
 #include <keel/algo.h>
 #include <keel/arena.h>
@@ -22,7 +22,7 @@
 
 namespace numkit::ide {
 
-namespace detail {
+namespace worker_detail {
 
 bool projectAxesChildSeries(
     const gfx::GraphicsScene& scene,
@@ -574,6 +574,6 @@ bool projectAxesChildSeries(
     return true;
 }
 
-} // namespace detail
+} // namespace worker_detail
 
 } // namespace numkit::ide

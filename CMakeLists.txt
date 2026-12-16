@@ -146,7 +146,10 @@ if(NUMKIT_IDE_WORKER_BUILD_TESTS AND NUMKIT_BUILD_TESTS)
         FetchContent_MakeAvailable(googletest)
     endif()
 
-    add_executable(numkit_ide_worker_test tests/ide_session_test.cpp)
+    add_executable(numkit_ide_worker_test
+        tests/cpp_api_test.cpp
+        tests/ide_session_test.cpp
+    )
     target_link_libraries(numkit_ide_worker_test PRIVATE numkit_ide_worker numkit_graphics numkit GTest::gtest_main)
     if(MSVC)
         target_compile_options(numkit_ide_worker_test PRIVATE /W4 /MP /bigobj)

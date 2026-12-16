@@ -1,4 +1,4 @@
-#include "ide_figure_service.hpp"
+#include "figure/figure_service.hpp"
 
 #include <keel/algo.h>
 #include <keel/arena.h>
@@ -22,7 +22,7 @@
 
 namespace numkit::ide {
 
-namespace detail {
+namespace worker_detail {
 
 [[nodiscard]] keel::Array<keel::f64> copyAllVec(const FastVecReader& r) {
     keel::Array<keel::f64> out;
@@ -436,6 +436,6 @@ void decimateSeries1DM4(
     }
 }
 
-} // namespace detail
+} // namespace worker_detail
 
 } // namespace numkit::ide

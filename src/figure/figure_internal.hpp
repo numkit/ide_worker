@@ -11,7 +11,7 @@
 #include <numkit/value/coercions.hpp>
 #include <numkit/value/value.hpp>
 
-namespace numkit::ide::detail {
+namespace numkit::ide::worker_detail {
 
 [[nodiscard]] inline bool eqNoCase(keel::StringRef a, keel::StringRef b) noexcept {
     return a.equals_ignore_ascii_case(b);
@@ -194,4 +194,4 @@ void projectStandardAxes(
     WireAxesData& dst
 );
 
-} // namespace numkit::ide::detail
+} // namespace numkit::ide::worker_detail

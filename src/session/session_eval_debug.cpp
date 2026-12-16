@@ -1,8 +1,8 @@
 #include "session/session_state.hpp"
 
-#include "ide_figure_service.hpp"
-#include "ide_value_format.hpp"
-#include "ide_var_service.hpp"
+#include "figure/figure_service.hpp"
+#include "format/value_format.hpp"
+#include "workspace/var_service.hpp"
 
 #include <keel/exception.h>
 #include <keel/format.h>
@@ -32,7 +32,7 @@ void IdeSession::Impl::finishDebugTransition(
     keel::ipc::IpcChannel& channel
 ) {
     if (debugSession_.takeClearScreen()) {
-        detail::sendClearScreenEvent(0u, channel);
+        worker_detail::sendClearScreenEvent(0u, channel);
     }
     const keel::String dbg_out = debugSession_.takeOutput();
     if (!dbg_out.empty()) {
@@ -179,7 +179,7 @@ void IdeSession::Impl::handleDebugStep(const keel::ipc::Frame& req, keel::ipc::I
 
     engine_.clearCancel();
     evalRunning_.store(true, keel::MemoryOrder::Release);
-    const ExecStatus st = debugSession_.resume(detail::toEngineDebugAction(sreq.action));
+    const ExecStatus st = debugSession_.resume(worker_detail::toEngineDebugAction(sreq.action));
     evalRunning_.store(false, keel::MemoryOrder::Release);
     engine_.clearCancel();
 
@@ -229,7 +229,7 @@ void IdeSession::Impl::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcCha
     if (debugSession_.isActive() && !ereq.silent) {
         const keel::String dbg_out = debugSession_.eval(ereq.code.as_ref());
         if (debugSession_.takeClearScreen()) {
-            detail::sendClearScreenEvent(req.request_id, channel);
+            worker_detail::sendClearScreenEvent(req.request_id, channel);
         }
         if (!dbg_out.empty()) {
             StdoutChunkEvent evt;
@@ -258,7 +258,7 @@ void IdeSession::Impl::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcCha
     const bool has_origin = !ereq.script_dir.empty() || !ereq.script_file.empty();
     Engine::EvalResult r;
     {
-        detail::ScopedEngineIoHooks io_hooks(
+        worker_detail::ScopedEngineIoHooks io_hooks(
             engine_,
             [&](keel::StringRef text) {
                 if (ereq.silent) return;
@@ -272,7 +272,7 @@ void IdeSession::Impl::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcCha
             },
             [&]() {
                 if (ereq.silent) return;
-                detail::sendClearScreenEvent(req.request_id, channel);
+                worker_detail::sendClearScreenEvent(req.request_id, channel);
             }
         );
 

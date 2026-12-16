@@ -13,7 +13,7 @@
 
 namespace numkit::ide {
 
-namespace detail {
+namespace worker_detail {
 
 [[nodiscard]] inline DebugAction toEngineDebugAction(WireDebugAction a) noexcept {
     switch (a) {
@@ -59,7 +59,7 @@ struct ScopedEngineIoHooks {
     }
 };
 
-} // namespace detail
+} // namespace worker_detail
 
 struct ClientPeer {
     keel::u64 id = 0u;

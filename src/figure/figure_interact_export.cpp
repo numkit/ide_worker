@@ -1,4 +1,4 @@
-#include "ide_figure_service.hpp"
+#include "figure/figure_service.hpp"
 
 #include <keel/algo.h>
 #include <keel/arena.h>
@@ -76,7 +76,7 @@ FigureHitTestResponse handleFigureHitTest(
     for (keel::usize s_idx = 0u; s_idx < ax_children.size(); ++s_idx) {
         const gfx::NodeId cid = ax_children[s_idx];
         if (!scene.hasNode(cid)) continue;
-        if (detail::eqNoCase(detail::propStr(scene, cid, "Visible", mr).as_ref(), "off")) continue;
+        if (worker_detail::eqNoCase(worker_detail::propStr(scene, cid, "Visible", mr).as_ref(), "off")) continue;
         const gfx::ClassId ch_cls = scene.classOf(cid);
 
         const bool right_y = (scene.rulerAxisOf(cid) == 'Y');
@@ -88,11 +88,11 @@ FigureHitTestResponse handleFigureHitTest(
 
         WireRgb scol{0u, 114u, 189u};
         WireColorMode cm = WireColorMode::Fixed;
-        detail::parseColorProp(scene, cid, "Color", mr, scol, cm);
+        worker_detail::parseColorProp(scene, cid, "Color", mr, scol, cm);
         if (!scene.hasProperty(cid, "Color")) {
-            detail::parseColorProp(scene, cid, "FaceColor", mr, scol, cm);
+            worker_detail::parseColorProp(scene, cid, "FaceColor", mr, scol, cm);
         }
-        const keel::String slbl = detail::propStr(scene, cid, "DisplayName", mr);
+        const keel::String slbl = worker_detail::propStr(scene, cid, "DisplayName", mr);
 
         if (ch_cls == gfx::ClassId::Image) {
             const Value cd = scene.getProperty(cid, "CData", mr);
@@ -130,46 +130,39 @@ FigureHitTestResponse handleFigureHitTest(
             continue;
         }
 
-        detail::FastVecReader xr{};
-        detail::FastVecReader yr{};
-        detail::FastVecReader zr{};
+        worker_detail::FastVecReader xr{};
+        worker_detail::FastVecReader yr{};
+        worker_detail::FastVecReader zr{};
         bool has_z = false;
 
         if (ch_cls == gfx::ClassId::AnimatedLine) {
             const gfx::AnimatedLineView alv = scene.animatedLinePointsView(cid);
-            xr = detail::FastVecReader::fromArray(alv.x);
-            yr = detail::FastVecReader::fromArray(alv.y);
+            xr = worker_detail::FastVecReader::fromArray(alv.x);
+            yr = worker_detail::FastVecReader::fromArray(alv.y);
             if (alv.hasZ && !alv.z.empty()) {
-                zr = detail::FastVecReader::fromArray(alv.z);
+                zr = worker_detail::FastVecReader::fromArray(alv.z);
                 has_z = true;
             }
         } else if (scene.hasProperty(cid, "XData") && scene.hasProperty(cid, "YData")) {
-            const Value xv = scene.getProperty(cid, "XData", mr);
-            const Value yv = scene.getProperty(cid, "YData", mr);
-            const Value zv = scene.hasProperty(cid, "ZData") ? scene.getProperty(cid, "ZData", mr) : Value();
-            // Need owned copies if getProperty synthesized a temporary Value, OR read directly from props if stored
-            const keel::Array<keel::f64> x_arr = detail::extractVec1D(xv);
-            const keel::Array<keel::f64> y_arr = detail::extractVec1D(yv);
-            const keel::Array<keel::f64> z_arr = detail::extractVec1D(zv);
-            // For 10M+ points stored explicitly on the node, avoid copying the whole vector.
+            // For 10M+ points stored explicitly on the node, read directly without copying.
             const Value* raw_x = scene.peekExplicitProperty(cid, "XData");
             const Value* raw_y = scene.peekExplicitProperty(cid, "YData");
             const Value* raw_z = scene.peekExplicitProperty(cid, "ZData");
             if (raw_y != nullptr && raw_y->isNumeric()) {
-                yr = detail::FastVecReader::fromValue(*raw_y);
-                xr = (raw_x != nullptr) ? detail::FastVecReader::fromValue(*raw_x, yr.len) : detail::FastVecReader::fromValue(Value(), yr.len);
+                yr = worker_detail::FastVecReader::fromValue(*raw_y);
+                xr = (raw_x != nullptr) ? worker_detail::FastVecReader::fromValue(*raw_x, yr.len) : worker_detail::FastVecReader::fromValue(Value(), yr.len);
                 if (raw_z != nullptr && !raw_z->isEmpty()) {
-                    zr = detail::FastVecReader::fromValue(*raw_z);
+                    zr = worker_detail::FastVecReader::fromValue(*raw_z);
                     has_z = true;
                 }
                 const keel::usize n = keel::min(xr.len, yr.len);
                 if (n == 0u) continue;
                 keel::usize i0 = 0u;
                 keel::usize i1 = n;
-                if (!req.x_log && req.x_hi > req.x_lo && detail::checkNonDecreasingX(xr, n)) {
+                if (!req.x_log && req.x_hi > req.x_lo && worker_detail::checkNonDecreasingX(xr, n)) {
                     const keel::f64 rad_x = (req.x_hi - req.x_lo) * 0.08;
-                    i0 = detail::lowerBoundX(xr, n, req.query_x - rad_x);
-                    i1 = detail::upperBoundX(xr, n, req.query_x + rad_x);
+                    i0 = worker_detail::lowerBoundX(xr, n, req.query_x - rad_x);
+                    i1 = worker_detail::upperBoundX(xr, n, req.query_x + rad_x);
                     if (i0 > 0u) --i0;
                     i1 = keel::min(n, i1 + 1u);
                 }
@@ -197,6 +190,12 @@ FigureHitTestResponse handleFigureHitTest(
                 }
                 continue;
             }
+            const Value xv = scene.getProperty(cid, "XData", mr);
+            const Value yv = scene.getProperty(cid, "YData", mr);
+            const Value zv = scene.hasProperty(cid, "ZData") ? scene.getProperty(cid, "ZData", mr) : Value();
+            const keel::Array<keel::f64> x_arr = worker_detail::extractVec1D(xv);
+            const keel::Array<keel::f64> y_arr = worker_detail::extractVec1D(yv);
+            const keel::Array<keel::f64> z_arr = worker_detail::extractVec1D(zv);
             for (keel::usize i = 0u; i < keel::min(x_arr.size(), y_arr.size()); ++i) {
                 const keel::f64 px = x_arr[i];
                 const keel::f64 py = y_arr[i];
@@ -354,7 +353,7 @@ FigureInteractResponse handleFigureInteract(
         case FigureInteractKind::ToggleLegend: {
             if (!scene.hasNode(req.axes_node_id)) break;
             if (const gfx::NodeId lg_id = scene.decorationId(req.axes_node_id, gfx::DecorationSlot::Legend); lg_id != gfx::kInvalidNodeId) {
-                const bool cur = !detail::eqNoCase(detail::propStr(scene, lg_id, "Visible", mr).as_ref(), "off");
+                const bool cur = !worker_detail::eqNoCase(worker_detail::propStr(scene, lg_id, "Visible", mr).as_ref(), "off");
                 scene.setProperty(lg_id, "Visible", Value::fromString(cur ? "off" : "on", mr), mr);
             } else {
                 keel::discard(scene.createOrUpdateLegend(req.axes_node_id, {}));
@@ -364,10 +363,10 @@ FigureInteractResponse handleFigureInteract(
         case FigureInteractKind::ToggleColorbar: {
             if (!scene.hasNode(req.axes_node_id)) break;
             if (scene.classOf(req.axes_node_id) == gfx::ClassId::HeatmapChart) {
-                const bool cur = !detail::eqNoCase(detail::propStr(scene, req.axes_node_id, "ColorbarVisible", mr).as_ref(), "off");
+                const bool cur = !worker_detail::eqNoCase(worker_detail::propStr(scene, req.axes_node_id, "ColorbarVisible", mr).as_ref(), "off");
                 scene.setProperty(req.axes_node_id, "ColorbarVisible", Value::fromString(cur ? "off" : "on", mr), mr);
             } else if (const gfx::NodeId cb_id = scene.decorationId(req.axes_node_id, gfx::DecorationSlot::ColorBar); cb_id != gfx::kInvalidNodeId) {
-                const bool cur = !detail::eqNoCase(detail::propStr(scene, cb_id, "Visible", mr).as_ref(), "off");
+                const bool cur = !worker_detail::eqNoCase(worker_detail::propStr(scene, cb_id, "Visible", mr).as_ref(), "off");
                 scene.setProperty(cb_id, "Visible", Value::fromString(cur ? "off" : "on", mr), mr);
             } else {
                 keel::discard(scene.createOrUpdateColorBar(req.axes_node_id));
@@ -376,7 +375,7 @@ FigureInteractResponse handleFigureInteract(
         }
         case FigureInteractKind::ToggleSeriesVisible: {
             if (scene.hasNode(req.target_node_id) && scene.hasProperty(req.target_node_id, "Visible")) {
-                const bool cur = !detail::eqNoCase(detail::propStr(scene, req.target_node_id, "Visible", mr).as_ref(), "off");
+                const bool cur = !worker_detail::eqNoCase(worker_detail::propStr(scene, req.target_node_id, "Visible", mr).as_ref(), "off");
                 scene.setProperty(req.target_node_id, "Visible", Value::fromString(cur ? "off" : "on", mr), mr);
             }
             break;
