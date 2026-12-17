@@ -1,5 +1,6 @@
 #pragma once
 
+#include "workspace/symbol_definition.hpp"
 #include <numkit/ide/ide_session.hpp>
 
 #include <keel/array.h>
@@ -126,9 +127,14 @@ struct IdeSession::Impl {
     VarStatsScope workspaceStatsScope_ = VarStatsScope::Full;
     keel::Atomic<bool> evalRunning_{false};
     MultiClientHub* activeHub_ = nullptr;
+    mutable keel::Mutex resolverSnapMutex_{};
+    SymbolResolverSnapshot resolverSnap_{};
 
     Impl();
     ~Impl();
+
+    void refreshResolverSnapshot();
+    [[nodiscard]] SymbolResolverSnapshot copyResolverSnapshot() const;
 
     bool processFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel);
     keel::i32 runBlocking(keel::ipc::IpcChannel& channel);

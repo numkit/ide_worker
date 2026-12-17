@@ -2,6 +2,7 @@
 
 #include "figure/figure_service.hpp"
 #include "format/value_format.hpp"
+#include "workspace/symbol_definition.hpp"
 #include "workspace/var_service.hpp"
 
 #include <keel/exception.h>
@@ -37,7 +38,7 @@ void IdeSession::Impl::handleOpenClientEndpoint(const keel::ipc::Frame& req, kee
         hub->listener = keel::move(ln_res.value());
         hub->endpoint = ep.clone();
 
-        auto accept_res = keel::Thread::spawn([hub]() {
+        auto accept_res = keel::Thread::spawn([this, hub]() {
             for (;;) {
                 auto conn = hub->listener.accept();
                 if (conn.is_err()) {
@@ -51,7 +52,7 @@ void IdeSession::Impl::handleOpenClientEndpoint(const keel::ipc::Frame& req, kee
                 peer->channel = keel::move(conn.value());
 
                 keel::Arc<ClientPeer> peer_ref = peer;
-                auto rx_res = keel::Thread::spawn([hub, peer_ref]() {
+                auto rx_res = keel::Thread::spawn([this, hub, peer_ref]() {
                     for (;;) {
                         auto rx = peer_ref->channel.recv();
                         if (rx.is_err()) {
@@ -70,6 +71,10 @@ void IdeSession::Impl::handleOpenClientEndpoint(const keel::ipc::Frame& req, kee
                         }
                         if (mt == IdeMsgType::CancelReq) {
                             keel::discard(peer_ref->channel.send(keel::to_underlying(IdeMsgType::PongResp), frame.request_id));
+                            continue;
+                        }
+                        if (mt == IdeMsgType::ResolveDefinitionReq) {
+                            handleResolveDefinition(this->copyResolverSnapshot(), frame, peer_ref->channel);
                             continue;
                         }
                         keel::LockGuard<keel::Mutex> lock(hub->queue_mutex);
@@ -117,6 +122,7 @@ void IdeSession::Impl::handleOpenClientEndpoint(const keel::ipc::Frame& req, kee
 
 
 keel::i32 IdeSession::Impl::runBlocking(keel::ipc::IpcChannel& channel) {
+    refreshResolverSnapshot();
     MultiClientHub hub;
     hub.primary = &channel;
     activeHub_ = &hub;
@@ -158,6 +164,10 @@ keel::i32 IdeSession::Impl::runBlocking(keel::ipc::IpcChannel& channel) {
                 hub.stopping = true;
                 hub.queue_cv.notify_all();
                 break;
+            }
+            if (mt == IdeMsgType::ResolveDefinitionReq) {
+                handleResolveDefinition(this->copyResolverSnapshot(), frame, channel);
+                continue;
             }
 
             keel::LockGuard<keel::Mutex> lock(hub.queue_mutex);

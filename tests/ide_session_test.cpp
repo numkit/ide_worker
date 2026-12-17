@@ -1575,3 +1575,368 @@ TEST(IdeSessionTest, RunFunctionAndClassdefFilesAndMinrhsError)
     (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
     thr.value().join();
 }
+
+TEST(IdeSessionTest, ResolveSymbolDefinitionAndNonBlockingLookup)
+{
+    auto tmp_res = keel::fs_create_temp_dir("nk_def_test_");
+    ASSERT_TRUE(tmp_res.is_ok());
+    const keel::String root = keel::path_normalize(tmp_res.value().as_ref());
+    const keel::String pkg_dir = keel::path_join(root.as_ref(), "+my_pkg");
+    ASSERT_TRUE(keel::fs_create_dirs(pkg_dir.as_ref()).is_ok());
+
+    const keel::String ext_path = keel::path_normalize(keel::path_join(root.as_ref(), "ext_gain.m"));
+    ASSERT_TRUE(keel::fs_write_text(ext_path.as_ref(),
+        "% Header comment line 1\n"
+        "% Header comment line 2\n"
+        "function y = ext_gain(x)\n"
+        "    y = x * 2;\n"
+        "end\n"
+    ).is_ok());
+
+    const keel::String pkg_fn_path = keel::path_normalize(keel::path_join(pkg_dir.as_ref(), "helper_ns.m"));
+    ASSERT_TRUE(keel::fs_write_text(pkg_fn_path.as_ref(),
+        "function out = helper_ns(v)\n"
+        "    out = v + 10;\n"
+        "end\n"
+    ).is_ok());
+
+    const keel::String cls_path = keel::path_normalize(keel::path_join(root.as_ref(), "MyFilter.m"));
+    ASSERT_TRUE(keel::fs_write_text(cls_path.as_ref(),
+        "classdef MyFilter\n"
+        "    properties\n"
+        "        gain = 1.5;\n"
+        "    end\n"
+        "    methods\n"
+        "        function obj = MyFilter(g)\n"
+        "            obj.gain = g;\n"
+        "        end\n"
+        "        function y = step(obj, u)\n"
+        "            y = u * obj.gain;\n"
+        "        end\n"
+        "    end\n"
+        "end\n"
+    ).is_ok());
+
+    keel::ipc::ChannelOptions opts{};
+    opts.magic = kIdeMagic;
+    auto pair = keel::ipc::IpcChannel::create_pair(opts);
+    ASSERT_TRUE(pair.is_ok());
+
+    keel::ipc::IpcChannel client = keel::move(pair.value().first);
+    keel::ipc::IpcChannel server = keel::move(pair.value().second);
+
+    IdeSession session;
+    session.engine().setCwd(root.as_ref());
+
+    auto thr = keel::Thread::spawn([&]() {
+        (void)session.runBlocking(server);
+    }, "ide-def-worker");
+    ASSERT_TRUE(thr.is_ok());
+
+    keel::u32 req_id = 1u;
+
+    const keel::String code_main = keel::String::from(
+        "function total = main_fn(in_val)\n"
+        "  scale = 3;\n"
+        "  vec(1) = in_val;\n"
+        "  [lo_v, hi_v] = split_pair(vec);\n"
+        "  for k_idx = 1:2\n"
+        "    total = local_add(scale, lo_v + k_idx) + ext_gain(hi_v);\n"
+        "  end\n"
+        "  ns_res = my_pkg.helper_ns(total);\n"
+        "  flt = MyFilter(2);\n"
+        "  out_m = flt.step(ns_res) + det([1 0; 0 1]); % in_val\n"
+        "\n"
+        "function s = local_add(a, b)\n"
+        "  local_only = a + b;\n"
+        "  s = local_only + scale;\n"
+        "\n"
+        "function [p1, p2] = split_pair(arr)\n"
+        "  p1 = arr(1);\n"
+        "  p2 = arr(1);\n"
+    );
+
+    auto askDef = [&](keel::StringRef buf, keel::u32 line, keel::u32 col, keel::StringRef sym,
+                      keel::ArrayRef<WireOpenBuffer> dirty = {}) -> ResolveDefinitionResponse {
+        ResolveDefinitionRequest dreq;
+        dreq.code = keel::String::from(buf);
+        dreq.script_file = keel::path_normalize(keel::path_join(root.as_ref(), "main_fn.m"));
+        dreq.script_dir = root.clone();
+        dreq.symbol = keel::String::from(sym);
+        dreq.line = line;
+        dreq.col = col;
+        for (keel::usize i = 0u; i < dirty.size(); ++i) {
+            dreq.dirty_buffers.push_back(dirty[i].clone());
+        }
+        EXPECT_TRUE(client.send(encode_resolve_definition_req(req_id, dreq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::ResolveDefinitionResp);
+        auto dec = decode_resolve_definition_resp(msg.reply.bytes());
+        EXPECT_TRUE(dec.is_ok());
+        return dec.is_ok() ? keel::move(dec.value()) : ResolveDefinitionResponse{};
+    };
+
+    // 1. Parameter jump (`in_val` on line 3 -> param on line 1)
+    {
+        const auto r = askDef(code_main.as_ref(), 3u, 12u, "in_val");
+        EXPECT_EQ(r.kind, DefinitionTargetKind::Location);
+        EXPECT_TRUE(r.target_file.empty());
+        EXPECT_EQ(r.target_line, 1u);
+        EXPECT_EQ(r.target_col, 26u);
+    }
+
+    // 2. Local variable assignment (`scale` on line 6 -> line 2) and isolated end-less subfunction (`scale` on line 14 -> NotFound!)
+    {
+        const auto r1 = askDef(code_main.as_ref(), 6u, 24u, "scale");
+        EXPECT_EQ(r1.kind, DefinitionTargetKind::Location);
+        EXPECT_TRUE(r1.target_file.empty());
+        EXPECT_EQ(r1.target_line, 2u);
+        EXPECT_EQ(r1.target_col, 3u);
+
+        const auto r2 = askDef(code_main.as_ref(), 14u, 21u, "scale");
+        EXPECT_EQ(r2.kind, DefinitionTargetKind::NotFound);
+    }
+
+    // 3. MULTI_ASSIGN (`lo_v` on line 6 -> line 4) & `for` loop var (`k_idx` on line 6 -> line 5)
+    {
+        const auto r_lo = askDef(code_main.as_ref(), 6u, 32u, "lo_v");
+        EXPECT_EQ(r_lo.kind, DefinitionTargetKind::Location);
+        EXPECT_EQ(r_lo.target_line, 4u);
+
+        const auto r_k = askDef(code_main.as_ref(), 6u, 39u, "k_idx");
+        EXPECT_EQ(r_k.kind, DefinitionTargetKind::Location);
+        EXPECT_EQ(r_k.target_line, 5u);
+    }
+
+    // 4. Local subfunction (`local_add` on line 6 -> line 12, col 14; `split_pair` on line 4 -> line 16, col 21)
+    {
+        const auto r_loc = askDef(code_main.as_ref(), 6u, 15u, "local_add");
+        EXPECT_EQ(r_loc.kind, DefinitionTargetKind::Location);
+        EXPECT_TRUE(r_loc.target_file.empty());
+        EXPECT_EQ(r_loc.target_line, 12u);
+        EXPECT_EQ(r_loc.target_col, 14u);
+
+        const auto r_sp = askDef(code_main.as_ref(), 4u, 19u, "split_pair");
+        EXPECT_EQ(r_sp.kind, DefinitionTargetKind::Location);
+        EXPECT_EQ(r_sp.target_line, 16u);
+        EXPECT_EQ(r_sp.target_col, 21u);
+    }
+
+    // 5. External `.m` file (`ext_gain` on line 6 -> ext_gain.m line 3, col 14 past header comments)
+    {
+        const auto r_ext = askDef(code_main.as_ref(), 6u, 50u, "ext_gain");
+        EXPECT_EQ(r_ext.kind, DefinitionTargetKind::Location);
+        EXPECT_TRUE(keel::fs_same_file(r_ext.target_file.as_ref(), ext_path.as_ref()));
+        EXPECT_EQ(r_ext.target_line, 3u);
+        EXPECT_EQ(r_ext.target_col, 14u);
+    }
+
+    // 6. Dirty buffer override on external `.m` file
+    {
+        WireOpenBuffer dirty;
+        dirty.file_path = ext_path.clone();
+        dirty.code = keel::String::from(
+            "% Line 1\n% Line 2\n% Line 3\n% Line 4\n"
+            "function y = ext_gain(x)\n"
+            "  y = x * 5;\n"
+            "end\n"
+        );
+        const auto r_dirty = askDef(code_main.as_ref(), 6u, 50u, "ext_gain", keel::ArrayRef<WireOpenBuffer>(&dirty, 1u));
+        EXPECT_EQ(r_dirty.kind, DefinitionTargetKind::Location);
+        EXPECT_EQ(r_dirty.target_line, 5u);
+    }
+
+    // 7. Package function (`my_pkg.helper_ns` on line 8 -> +my_pkg/helper_ns.m line 1)
+    {
+        const auto r_pkg = askDef(code_main.as_ref(), 8u, 20u, "helper_ns");
+        EXPECT_EQ(r_pkg.kind, DefinitionTargetKind::Location);
+        EXPECT_TRUE(keel::fs_same_file(r_pkg.target_file.as_ref(), pkg_fn_path.as_ref()));
+        EXPECT_EQ(r_pkg.target_line, 1u);
+        EXPECT_EQ(r_pkg.target_col, 16u);
+    }
+
+    // 8. Constructor & method (`MyFilter` on line 9 -> MyFilter.m ctor line 6; `flt.step` on line 10 -> line 9)
+    {
+        const auto r_cls = askDef(code_main.as_ref(), 9u, 10u, "MyFilter");
+        EXPECT_EQ(r_cls.kind, DefinitionTargetKind::Location);
+        EXPECT_TRUE(keel::fs_same_file(r_cls.target_file.as_ref(), cls_path.as_ref()));
+        EXPECT_EQ(r_cls.target_line, 6u);
+
+        const auto r_mth = askDef(code_main.as_ref(), 10u, 16u, "step");
+        EXPECT_EQ(r_mth.kind, DefinitionTargetKind::Location);
+        EXPECT_TRUE(keel::fs_same_file(r_mth.target_file.as_ref(), cls_path.as_ref()));
+        EXPECT_EQ(r_mth.target_line, 9u);
+    }
+
+    // 9. `obj.gain` inside classdef method resolves to property in MyFilter.m (line 3)
+    {
+        const auto cls_read = keel::fs_read_text(cls_path.as_ref());
+        ASSERT_TRUE(cls_read.is_ok());
+        ResolveDefinitionRequest dreq;
+        dreq.code = cls_read.value().clone();
+        dreq.script_file = cls_path.clone();
+        dreq.script_dir = root.clone();
+        dreq.symbol = keel::String::from("gain");
+        dreq.line = 10u;
+        dreq.col = 25u;
+        ASSERT_TRUE(client.send(encode_resolve_definition_req(req_id, dreq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::ResolveDefinitionResp);
+        auto dec = decode_resolve_definition_resp(msg.reply.bytes());
+        ASSERT_TRUE(dec.is_ok());
+        EXPECT_EQ(dec.value().kind, DefinitionTargetKind::Location);
+        EXPECT_EQ(dec.value().target_line, 3u);
+    }
+
+    // 10. Built-in function (`det` on line 10 -> Builtin) & comment identifier -> NotFound
+    {
+        const auto r_bi = askDef(code_main.as_ref(), 10u, 31u, "det");
+        EXPECT_EQ(r_bi.kind, DefinitionTargetKind::Builtin);
+        EXPECT_EQ(r_bi.symbol_display, "det");
+
+        const auto r_cmt = askDef(code_main.as_ref(), 10u, 52u, "in_val");
+        EXPECT_EQ(r_cmt.kind, DefinitionTargetKind::NotFound);
+    }
+
+    // 11. Struct fields, superclass @Base calls, branch constructor inference, & call before shadowing assign
+    {
+        const keel::String base_path = keel::path_normalize(keel::path_join(root.as_ref(), "BaseProc.m"));
+        ASSERT_TRUE(keel::fs_write_text(base_path.as_ref(),
+            "classdef BaseProc\n"
+            "    properties\n"
+            "        bias = 0;\n"
+            "    end\n"
+            "    methods\n"
+            "        function obj = BaseProc(b)\n"
+            "            obj.bias = b;\n"
+            "        end\n"
+            "        function y = step(obj, x)\n"
+            "            y = x + obj.bias;\n"
+            "        end\n"
+            "    end\n"
+            "end\n"
+        ).is_ok());
+
+        const keel::String sub_path = keel::path_normalize(keel::path_join(root.as_ref(), "SubProc.m"));
+        const keel::String sub_code = keel::String::from(
+            "classdef SubProc < BaseProc\n"
+            "    methods\n"
+            "        function obj = SubProc(b)\n"
+            "            obj = obj@BaseProc(b);\n"
+            "        end\n"
+            "        function y = run(obj, x)\n"
+            "            y = step@BaseProc(obj, x);\n"
+            "        end\n"
+            "    end\n"
+            "end\n"
+        );
+        ASSERT_TRUE(keel::fs_write_text(sub_path.as_ref(), sub_code.as_ref()).is_ok());
+
+        const keel::String helper_calc_path = keel::path_normalize(keel::path_join(root.as_ref(), "helper_calc.m"));
+        ASSERT_TRUE(keel::fs_write_text(helper_calc_path.as_ref(),
+            "function out = helper_calc(v)\n"
+            "    out = v + 1;\n"
+            "end\n"
+        ).is_ok());
+
+        // 11a. Struct field assignments `cfg.fs` and `cfg(1).gain`
+        const keel::String struct_code = keel::String::from(
+            "cfg.fs = 48000;\n"
+            "cfg(1).gain = 3;\n"
+            "y = cfg.fs + cfg(2).gain;\n"
+        );
+        const auto r_fs = askDef(struct_code.as_ref(), 3u, 9u, "fs");
+        EXPECT_EQ(r_fs.kind, DefinitionTargetKind::Location);
+        EXPECT_EQ(r_fs.target_line, 1u);
+        EXPECT_EQ(r_fs.target_col, 5u);
+
+        const auto r_gn = askDef(struct_code.as_ref(), 3u, 21u, "gain");
+        EXPECT_EQ(r_gn.kind, DefinitionTargetKind::Location);
+        EXPECT_EQ(r_gn.target_line, 2u);
+        EXPECT_EQ(r_gn.target_col, 8u);
+
+        // 11b. Superclass `obj@BaseProc` -> BaseProc ctor (line 6); `step@BaseProc` -> BaseProc.step (line 9)
+        {
+            ResolveDefinitionRequest dreq;
+            dreq.code = sub_code.clone();
+            dreq.script_file = sub_path.clone();
+            dreq.script_dir = root.clone();
+            dreq.symbol = keel::String::from("obj");
+            dreq.line = 4u;
+            dreq.col = 19u;
+            ASSERT_TRUE(client.send(encode_resolve_definition_req(req_id, dreq).value()).is_ok());
+            auto msg = waitForResponse(client, req_id++, IdeMsgType::ResolveDefinitionResp);
+            auto dec = decode_resolve_definition_resp(msg.reply.bytes());
+            ASSERT_TRUE(dec.is_ok());
+            EXPECT_EQ(dec.value().kind, DefinitionTargetKind::Location);
+            EXPECT_TRUE(keel::fs_same_file(dec.value().target_file.as_ref(), base_path.as_ref()));
+            EXPECT_EQ(dec.value().target_line, 6u);
+        }
+        {
+            ResolveDefinitionRequest dreq;
+            dreq.code = sub_code.clone();
+            dreq.script_file = sub_path.clone();
+            dreq.script_dir = root.clone();
+            dreq.symbol = keel::String::from("step");
+            dreq.line = 7u;
+            dreq.col = 17u;
+            ASSERT_TRUE(client.send(encode_resolve_definition_req(req_id, dreq).value()).is_ok());
+            auto msg = waitForResponse(client, req_id++, IdeMsgType::ResolveDefinitionResp);
+            auto dec = decode_resolve_definition_resp(msg.reply.bytes());
+            ASSERT_TRUE(dec.is_ok());
+            EXPECT_EQ(dec.value().kind, DefinitionTargetKind::Location);
+            EXPECT_TRUE(keel::fs_same_file(dec.value().target_file.as_ref(), base_path.as_ref()));
+            EXPECT_EQ(dec.value().target_line, 9u);
+        }
+
+        // 11c. Branch constructor inference: `if true; flt = MyFilter(4); end; z = flt.step(5);`
+        const keel::String branch_code = keel::String::from(
+            "if true\n"
+            "    flt = MyFilter(4);\n"
+            "end\n"
+            "z = flt.step(5);\n"
+        );
+        const auto r_br = askDef(branch_code.as_ref(), 4u, 9u, "step");
+        EXPECT_EQ(r_br.kind, DefinitionTargetKind::Location);
+        EXPECT_TRUE(keel::fs_same_file(r_br.target_file.as_ref(), cls_path.as_ref()));
+        EXPECT_EQ(r_br.target_line, 9u);
+
+        // 11d. Call before later shadowing assignment in script jumps to helper_calc.m!
+        const keel::String shadow_code = keel::String::from(
+            "r = helper_calc(5);\n"
+            "helper_calc = 99;\n"
+        );
+        const auto r_sh = askDef(shadow_code.as_ref(), 1u, 6u, "helper_calc");
+        EXPECT_EQ(r_sh.kind, DefinitionTargetKind::Location);
+        EXPECT_TRUE(keel::fs_same_file(r_sh.target_file.as_ref(), helper_calc_path.as_ref()));
+        EXPECT_EQ(r_sh.target_line, 1u);
+    }
+
+    // 12. Non-blocking ResolveDefinitionReq while long EvalReq is actively running on worker thread!
+    {
+        EvalRequest loop_req;
+        loop_req.code = keel::String::from("busy_cnt = 0; while true; busy_cnt = busy_cnt + 1; end");
+        const keel::u32 eval_id = req_id++;
+        ASSERT_TRUE(client.send(encode_eval_req(eval_id, loop_req).value()).is_ok());
+        keel::sleep_ms(30u);
+
+        ResolveDefinitionRequest dreq;
+        dreq.code = keel::String::from("x = det([1 2; 3 4]);\n");
+        dreq.symbol = keel::String::from("det");
+        dreq.line = 1u;
+        dreq.col = 5u;
+        const keel::u32 def_id = req_id++;
+        ASSERT_TRUE(client.send(encode_resolve_definition_req(def_id, dreq).value()).is_ok());
+        auto def_msg = waitForResponse(client, def_id, IdeMsgType::ResolveDefinitionResp, 1000ULL);
+        auto def_dec = decode_resolve_definition_resp(def_msg.reply.bytes());
+        ASSERT_TRUE(def_dec.is_ok());
+        EXPECT_EQ(def_dec.value().kind, DefinitionTargetKind::Builtin);
+
+        ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::CancelReq), req_id).is_ok());
+        (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
+        (void)waitForResponse(client, eval_id, IdeMsgType::EvalResp);
+    }
+
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::ShutdownReq), req_id).is_ok());
+    (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
+    thr.value().join();
+    keel::discard(keel::fs_remove_all(root.as_ref()));
+}

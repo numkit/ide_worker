@@ -148,6 +148,7 @@ void IdeSession::Impl::handleDebugStart(const keel::ipc::Frame& req, keel::ipc::
         debugSession_.setBreakpoints(dreq.breakpoints.as_ref());
     }
 
+    refreshResolverSnapshot();
     finishDebugTransition(req.request_id, st, true, channel);
 }
 
@@ -183,6 +184,7 @@ void IdeSession::Impl::handleDebugStep(const keel::ipc::Frame& req, keel::ipc::I
     evalRunning_.store(false, keel::MemoryOrder::Release);
     engine_.clearCancel();
 
+    refreshResolverSnapshot();
     finishDebugTransition(req.request_id, st, true, channel);
 }
 
@@ -314,6 +316,7 @@ void IdeSession::Impl::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcCha
     }
 
     try {
+        refreshResolverSnapshot();
         if (ereq.emit_workspace_snap) {
             pushWorkspaceSnap(0u, channel);
         }

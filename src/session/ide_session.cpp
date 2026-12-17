@@ -2,6 +2,7 @@
 
 #include "figure/figure_service.hpp"
 #include "format/value_format.hpp"
+#include "workspace/symbol_definition.hpp"
 #include "workspace/var_service.hpp"
 
 #include <keel/exception.h>
@@ -17,10 +18,22 @@ IdeSession::Impl::Impl()
 {
     GraphicsLibrary::install(engine_);
     lastSceneGen_ = currentSceneGeneration(engine_);
+    refreshResolverSnapshot();
 }
 
 IdeSession::Impl::~Impl() {
     stopDebugIfActive();
+}
+
+void IdeSession::Impl::refreshResolverSnapshot() {
+    SymbolResolverSnapshot next = buildSymbolResolverSnapshot(engine_);
+    keel::LockGuard<keel::Mutex> lock(resolverSnapMutex_);
+    resolverSnap_ = keel::move(next);
+}
+
+SymbolResolverSnapshot IdeSession::Impl::copyResolverSnapshot() const {
+    keel::LockGuard<keel::Mutex> lock(resolverSnapMutex_);
+    return resolverSnap_.clone();
 }
 
 IdeSession::IdeSession() : impl_(keel::make_unique<Impl>()) {}
@@ -193,6 +206,7 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
     case IdeMsgType::ResetWorkspaceReq: {
         stopDebugIfActive();
         keel::discard(engine_.evalSafe("clear all"));
+        refreshResolverSnapshot();
         pushWorkspaceSnap(req.request_id, channel, true);
         pushFigureListIfChanged(channel);
         return true;
@@ -338,6 +352,7 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
             engine_.setCwd(dec.value().path.as_ref());
             resp.ok = true;
             resp.path = engine_.cwd().clone();
+            refreshResolverSnapshot();
         } catch (const keel::Exception& e) {
             resp.ok = false;
             resp.error_msg = keel::String::from(e.what());
@@ -355,6 +370,11 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
     }
     case IdeMsgType::CheckSyntaxReq: {
         handleCheckSyntax(req, channel);
+        return true;
+    }
+    case IdeMsgType::ResolveDefinitionReq: {
+        refreshResolverSnapshot();
+        handleResolveDefinition(copyResolverSnapshot(), req, channel);
         return true;
     }
     case IdeMsgType::DebugStartReq: {

@@ -35,7 +35,9 @@ if(NOT TARGET numkit_graphics)
     endif()
 endif()
 
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../ide/include/numkit/ide/ide_protocol.hpp")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../ide/include/numkit/ide/ide_protocol.hpp")
+    set(_NUMKIT_IDE_PROTOCOL_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/../../../ide/include")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../ide/include/numkit/ide/ide_protocol.hpp")
     set(_NUMKIT_IDE_PROTOCOL_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/../ide/include")
 else()
     FetchContent_Declare(
@@ -100,6 +102,7 @@ add_library(numkit_ide_worker STATIC
     src/session/session_hub_runner.cpp
     src/format/value_preview.cpp
     src/format/value_stats.cpp
+    src/workspace/symbol_definition.cpp
     src/workspace/var_mutation.cpp
     src/workspace/var_inspect_tile.cpp
     src/figure/figure_decimate_1d.cpp
