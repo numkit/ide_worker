@@ -22,6 +22,7 @@ struct CollectedMessages {
     keel::Array<StdoutChunkEvent> stdouts;
     keel::Optional<WorkspaceSnapResponse> workspace;
     keel::Optional<FigureListResponse> figure_list;
+    keel::Optional<SearchPathResponse> search_path;
 };
 
 CollectedMessages waitForResponse(
@@ -68,6 +69,13 @@ CollectedMessages waitForResponse(
             EXPECT_TRUE(fl.is_ok());
             if (!fl.is_ok()) return out;
             out.figure_list = keel::move(fl.value());
+            continue;
+        }
+        if (mt == IdeMsgType::SearchPathResp && frame.request_id == 0u) {
+            auto sp = decode_search_path_resp(frame.bytes());
+            EXPECT_TRUE(sp.is_ok());
+            if (!sp.is_ok()) return out;
+            out.search_path = keel::move(sp.value());
             continue;
         }
         if (frame.request_id == expected_req_id) {
@@ -1910,7 +1918,331 @@ TEST(IdeSessionTest, ResolveSymbolDefinitionAndNonBlockingLookup)
         EXPECT_EQ(r_sh.target_line, 1u);
     }
 
-    // 12. Non-blocking ResolveDefinitionReq while long EvalReq is actively running on worker thread!
+    // 12. Static addpath/genpath AST evaluation, cross-tab addpath, CWD subtree fallback, & SearchPathReq IPC
+    {
+        auto ext_proj_res = keel::fs_create_temp_dir("nk_ide_subproj_");
+        ASSERT_TRUE(ext_proj_res.is_ok());
+        const keel::String ext_proj = keel::path_normalize(ext_proj_res.value().as_ref());
+        const keel::String proc_dir = keel::path_normalize(keel::path_join(ext_proj.as_ref(), "processing"));
+        const keel::String chan_dir = keel::path_normalize(keel::path_join(ext_proj.as_ref(), "channel"));
+        const keel::String util_dir = keel::path_normalize(keel::path_join(ext_proj.as_ref(), "utils"));
+        ASSERT_TRUE(keel::fs_create_dirs(proc_dir.as_ref()).is_ok());
+        ASSERT_TRUE(keel::fs_create_dirs(chan_dir.as_ref()).is_ok());
+        ASSERT_TRUE(keel::fs_create_dirs(util_dir.as_ref()).is_ok());
+
+        const keel::String sim_cfg_path = keel::path_normalize(keel::path_join(ext_proj.as_ref(), "sim_config.m"));
+        ASSERT_TRUE(keel::fs_write_text(sim_cfg_path.as_ref(),
+            "function cfg = sim_config()\n"
+            "    cfg.W = 8;\n"
+            "end\n"
+        ).is_ok());
+
+        const keel::String med_path = keel::path_normalize(keel::path_join(proc_dir.as_ref(), "median_compressor.m"));
+        ASSERT_TRUE(keel::fs_write_text(med_path.as_ref(),
+            "% MEDIAN_COMPRESSOR header\n"
+            "function y = median_compressor(x, W, dim)\n"
+            "    y = x;\n"
+            "end\n"
+        ).is_ok());
+
+        const keel::String alpha_path = keel::path_normalize(keel::path_join(util_dir.as_ref(), "alpha_effective.m"));
+        ASSERT_TRUE(keel::fs_write_text(alpha_path.as_ref(),
+            "function a = alpha_effective(f)\n"
+            "    a = f * 0.01;\n"
+            "end\n"
+        ).is_ok());
+
+        // Decoy built-in shadow inside un-added subfolder `processing/det.m` MUST NOT shadow built-in `det`!
+        const keel::String fake_det_path = keel::path_normalize(keel::path_join(proc_dir.as_ref(), "det.m"));
+        ASSERT_TRUE(keel::fs_write_text(fake_det_path.as_ref(),
+            "function out = det(x)\n"
+            "    out = x;\n"
+            "end\n"
+        ).is_ok());
+
+        const keel::String roc_path = keel::path_normalize(keel::path_join(ext_proj.as_ref(), "test_roc_quick.m"));
+        const keel::String roc_code = keel::String::from(
+            "sim_root = fileparts(mfilename('fullpath'));\n"
+            "if isempty(sim_root), sim_root = pwd; end\n"
+            "addpath(genpath(sim_root));\n"
+            "y = median_compressor(x, 5, 1);\n"
+        );
+        ASSERT_TRUE(keel::fs_write_text(roc_path.as_ref(), roc_code.as_ref()).is_ok());
+
+        const keel::String img_src_path = keel::path_normalize(keel::path_join(chan_dir.as_ref(), "image_source_method.m"));
+        const keel::String img_src_code = keel::String::from(
+            "function TL = image_source_method(f)\n"
+            "    c = sim_config();\n"
+            "    TL = alpha_effective(f) * c.W;\n"
+            "end\n"
+        );
+        ASSERT_TRUE(keel::fs_write_text(img_src_path.as_ref(), img_src_code.as_ref()).is_ok());
+
+        // 12a. Active file outside CWD with `sim_root = fileparts(mfilename('fullpath')); addpath(genpath(sim_root));`
+        //      resolves `median_compressor` in `processing/median_compressor.m` BEFORE running the script!
+        {
+            ResolveDefinitionRequest dreq;
+            dreq.code = roc_code.clone();
+            dreq.script_file = roc_path.clone();
+            dreq.script_dir = ext_proj.clone();
+            dreq.symbol = keel::String::from("median_compressor");
+            dreq.line = 4u;
+            dreq.col = 8u;
+            ASSERT_TRUE(client.send(encode_resolve_definition_req(req_id, dreq).value()).is_ok());
+            auto msg = waitForResponse(client, req_id++, IdeMsgType::ResolveDefinitionResp);
+            auto dec = decode_resolve_definition_resp(msg.reply.bytes());
+            ASSERT_TRUE(dec.is_ok());
+            EXPECT_EQ(dec.value().kind, DefinitionTargetKind::Location);
+            EXPECT_TRUE(keel::fs_same_file(dec.value().target_file.as_ref(), med_path.as_ref()));
+            EXPECT_EQ(dec.value().target_line, 2u);
+        }
+
+        // 12b. Cross-tab static addpath: active buffer `channel/image_source_method.m` + clean open buffer `test_roc_quick.m`
+        {
+            WireOpenBuffer open_roc;
+            open_roc.file_path = roc_path.clone();
+            open_roc.title = keel::String::from("test_roc_quick.m");
+            open_roc.code = roc_code.clone();
+            open_roc.is_dirty = false;
+
+            ResolveDefinitionRequest dreq;
+            dreq.code = img_src_code.clone();
+            dreq.script_file = img_src_path.clone();
+            dreq.script_dir = chan_dir.clone();
+            dreq.symbol = keel::String::from("alpha_effective");
+            dreq.line = 3u;
+            dreq.col = 12u;
+            dreq.dirty_buffers.push_back(open_roc.clone());
+            ASSERT_TRUE(client.send(encode_resolve_definition_req(req_id, dreq).value()).is_ok());
+            auto msg = waitForResponse(client, req_id++, IdeMsgType::ResolveDefinitionResp);
+            auto dec = decode_resolve_definition_resp(msg.reply.bytes());
+            ASSERT_TRUE(dec.is_ok());
+            EXPECT_EQ(dec.value().kind, DefinitionTargetKind::Location);
+            EXPECT_TRUE(keel::fs_same_file(dec.value().target_file.as_ref(), alpha_path.as_ref()));
+
+            dreq.symbol = keel::String::from("sim_config");
+            dreq.line = 2u;
+            dreq.col = 12u;
+            ASSERT_TRUE(client.send(encode_resolve_definition_req(req_id, dreq).value()).is_ok());
+            auto msg2 = waitForResponse(client, req_id++, IdeMsgType::ResolveDefinitionResp);
+            auto dec2 = decode_resolve_definition_resp(msg2.reply.bytes());
+            ASSERT_TRUE(dec2.is_ok());
+            EXPECT_EQ(dec2.value().kind, DefinitionTargetKind::Location);
+            EXPECT_TRUE(keel::fs_same_file(dec2.value().target_file.as_ref(), sim_cfg_path.as_ref()));
+        }
+
+        // 12c. Cached CWD subtree fallback (no addpath anywhere, CWD set to ext_proj)
+        //      resolves `alpha_effective` in `utils/` while built-in `det` STILL resolves to Builtin over `processing/det.m`!
+        {
+            ASSERT_TRUE(client.send(encode_set_cwd_req(req_id, ext_proj.as_ref()).value()).is_ok());
+            (void)waitForResponse(client, req_id++, IdeMsgType::CwdResp);
+
+            ResolveDefinitionRequest dreq;
+            dreq.code = keel::String::from("a = alpha_effective(100); b = det([1 0; 0 1]);\n");
+            dreq.script_file = img_src_path.clone();
+            dreq.script_dir = chan_dir.clone();
+            dreq.symbol = keel::String::from("alpha_effective");
+            dreq.line = 1u;
+            dreq.col = 8u;
+            ASSERT_TRUE(client.send(encode_resolve_definition_req(req_id, dreq).value()).is_ok());
+            auto msg = waitForResponse(client, req_id++, IdeMsgType::ResolveDefinitionResp);
+            auto dec = decode_resolve_definition_resp(msg.reply.bytes());
+            ASSERT_TRUE(dec.is_ok());
+            EXPECT_EQ(dec.value().kind, DefinitionTargetKind::Location);
+            EXPECT_TRUE(keel::fs_same_file(dec.value().target_file.as_ref(), alpha_path.as_ref()));
+
+            dreq.symbol = keel::String::from("det");
+            dreq.line = 1u;
+            dreq.col = 32u;
+            ASSERT_TRUE(client.send(encode_resolve_definition_req(req_id, dreq).value()).is_ok());
+            auto msg_bi = waitForResponse(client, req_id++, IdeMsgType::ResolveDefinitionResp);
+            auto dec_bi = decode_resolve_definition_resp(msg_bi.reply.bytes());
+            ASSERT_TRUE(dec_bi.is_ok());
+            EXPECT_EQ(dec_bi.value().kind, DefinitionTargetKind::Builtin);
+        }
+
+        // 12d. ModifySearchPathReq (AddWithSubfolders -> GetSearchPathReq -> RemoveWithSubfolders)
+        {
+            ModifySearchPathRequest mreq;
+            mreq.op = SearchPathOp::AddWithSubfolders;
+            mreq.paths.push_back(ext_proj.clone());
+            ASSERT_TRUE(client.send(encode_modify_search_path_req(req_id, mreq).value()).is_ok());
+            auto sp_msg = waitForResponse(client, req_id++, IdeMsgType::SearchPathResp);
+            auto sp_dec = decode_search_path_resp(sp_msg.reply.bytes());
+            ASSERT_TRUE(sp_dec.is_ok());
+            EXPECT_TRUE(sp_dec.value().ok);
+            bool has_proc = false;
+            for (keel::usize pi = 0u; pi < sp_dec.value().paths.size(); ++pi) {
+                if (keel::fs_same_file(proc_dir.as_ref(), sp_dec.value().paths[pi].as_ref())) {
+                    has_proc = true;
+                }
+            }
+            EXPECT_TRUE(has_proc);
+
+            ModifySearchPathRequest rreq;
+            rreq.op = SearchPathOp::RemoveWithSubfolders;
+            rreq.paths.push_back(ext_proj.clone());
+            ASSERT_TRUE(client.send(encode_modify_search_path_req(req_id, rreq).value()).is_ok());
+            auto rm_msg = waitForResponse(client, req_id++, IdeMsgType::SearchPathResp);
+            auto rm_dec = decode_search_path_resp(rm_msg.reply.bytes());
+            ASSERT_TRUE(rm_dec.is_ok());
+            EXPECT_TRUE(rm_dec.value().ok);
+            bool still_has_ext = false;
+            for (keel::usize pi = 0u; pi < rm_dec.value().paths.size(); ++pi) {
+                const keel::StringRef p = rm_dec.value().paths[pi].as_ref();
+                if (keel::fs_same_file(ext_proj.as_ref(), p) || keel::fs_same_file(proc_dir.as_ref(), p)) {
+                    still_has_ext = true;
+                }
+            }
+            EXPECT_FALSE(still_has_ext);
+        }
+
+        // 12e. Function-file entry point (`function run_suite()`, static `for d = {'extra_pkg'}`, `addpath`)
+        {
+            const keel::String extra_dir = keel::path_normalize(keel::path_join(ext_proj.as_ref(), "extra_pkg"));
+            ASSERT_TRUE(keel::fs_create_dirs(extra_dir.as_ref()).is_ok());
+            const keel::String extra_fn = keel::path_normalize(keel::path_join(extra_dir.as_ref(), "extra_helper.m"));
+            ASSERT_TRUE(keel::fs_write_text(extra_fn.as_ref(),
+                "function v = extra_helper(a)\n"
+                "    v = a + 7;\n"
+                "end\n"
+            ).is_ok());
+
+            const keel::String suite_path = keel::path_normalize(keel::path_join(ext_proj.as_ref(), "run_suite.m"));
+            const keel::String suite_code = keel::String::from(
+                "function y = run_suite(x)\n"
+                "    root_d = fileparts(mfilename('fullpath'));\n"
+                "    for sub = {'processing', 'extra_pkg'}\n"
+                "        addpath(fullfile(root_d, sub{1}));\n"
+                "    end\n"
+                "    y = median_compressor(x) + extra_helper(x);\n"
+                "end\n"
+            );
+
+            // Ensure CWD is unrelated (`root`), so only function-scoped static AST evaluation can resolve!
+            ASSERT_TRUE(client.send(encode_set_cwd_req(req_id, root.as_ref()).value()).is_ok());
+            (void)waitForResponse(client, req_id++, IdeMsgType::CwdResp);
+
+            ResolveDefinitionRequest dreq;
+            dreq.code = suite_code.clone();
+            dreq.script_file = suite_path.clone();
+            dreq.script_dir = ext_proj.clone();
+            dreq.symbol = keel::String::from("extra_helper");
+            dreq.line = 6u;
+            dreq.col = 34u;
+            ASSERT_TRUE(client.send(encode_resolve_definition_req(req_id, dreq).value()).is_ok());
+            auto msg_ex = waitForResponse(client, req_id++, IdeMsgType::ResolveDefinitionResp);
+            auto dec_ex = decode_resolve_definition_resp(msg_ex.reply.bytes());
+            ASSERT_TRUE(dec_ex.is_ok());
+            EXPECT_EQ(dec_ex.value().kind, DefinitionTargetKind::Location);
+            EXPECT_TRUE(keel::fs_same_file(dec_ex.value().target_file.as_ref(), extra_fn.as_ref()));
+        }
+
+        // 12f. Creating a new subfolder while CWD is unchanged invalidates mtime cache on next F12
+        {
+            ASSERT_TRUE(client.send(encode_set_cwd_req(req_id, ext_proj.as_ref()).value()).is_ok());
+            (void)waitForResponse(client, req_id++, IdeMsgType::CwdResp);
+
+            // Warm cache for ext_proj
+            ResolveDefinitionRequest warm_req;
+            warm_req.code = keel::String::from("z = alpha_effective(1);\n");
+            warm_req.script_file = sim_cfg_path.clone();
+            warm_req.script_dir = ext_proj.clone();
+            warm_req.symbol = keel::String::from("alpha_effective");
+            warm_req.line = 1u;
+            warm_req.col = 6u;
+            ASSERT_TRUE(client.send(encode_resolve_definition_req(req_id, warm_req).value()).is_ok());
+            (void)waitForResponse(client, req_id++, IdeMsgType::ResolveDefinitionResp);
+
+            const keel::String fresh_dir = keel::path_normalize(keel::path_join(ext_proj.as_ref(), "newly_created"));
+            ASSERT_TRUE(keel::fs_create_dirs(fresh_dir.as_ref()).is_ok());
+            const keel::String fresh_fn = keel::path_normalize(keel::path_join(fresh_dir.as_ref(), "fresh_helper.m"));
+            ASSERT_TRUE(keel::fs_write_text(fresh_fn.as_ref(),
+                "function z = fresh_helper(x)\n"
+                "    z = x * 3;\n"
+                "end\n"
+            ).is_ok());
+
+            ResolveDefinitionRequest dreq;
+            dreq.code = keel::String::from("z = fresh_helper(2);\n");
+            dreq.script_file = sim_cfg_path.clone();
+            dreq.script_dir = ext_proj.clone();
+            dreq.symbol = keel::String::from("fresh_helper");
+            dreq.line = 1u;
+            dreq.col = 6u;
+            ASSERT_TRUE(client.send(encode_resolve_definition_req(req_id, dreq).value()).is_ok());
+            auto msg_fr = waitForResponse(client, req_id++, IdeMsgType::ResolveDefinitionResp);
+            auto dec_fr = decode_resolve_definition_resp(msg_fr.reply.bytes());
+            ASSERT_TRUE(dec_fr.is_ok());
+            EXPECT_EQ(dec_fr.value().kind, DefinitionTargetKind::Location);
+            EXPECT_TRUE(keel::fs_same_file(dec_fr.value().target_file.as_ref(), fresh_fn.as_ref()));
+        }
+
+        // 12g. Debugger-paused EvalReq calling `addpath(...)` pushes SearchPathResp and refreshes resolver snapshot
+        {
+            ASSERT_TRUE(client.send(encode_set_cwd_req(req_id, root.as_ref()).value()).is_ok());
+            (void)waitForResponse(client, req_id++, IdeMsgType::CwdResp);
+
+            const keel::String dbg_sub = keel::path_normalize(keel::path_join(ext_proj.as_ref(), "dbg_extra"));
+            ASSERT_TRUE(keel::fs_create_dirs(dbg_sub.as_ref()).is_ok());
+            const keel::String dbg_fn = keel::path_normalize(keel::path_join(dbg_sub.as_ref(), "dbg_added_fn.m"));
+            ASSERT_TRUE(keel::fs_write_text(dbg_fn.as_ref(),
+                "function y = dbg_added_fn(x)\n"
+                "    y = x + 100;\n"
+                "end\n"
+            ).is_ok());
+
+            DebugStartRequest dsreq;
+            dsreq.script_file = keel::path_normalize(keel::path_join(root.as_ref(), "dbg_sp_pause.m"));
+            dsreq.script_dir = root.clone();
+            dsreq.code = keel::String::from("a = 1;\nb = a + 2;\n");
+            dsreq.breakpoints.push_back(2u);
+            ASSERT_TRUE(client.send(encode_debug_start_req(req_id, dsreq).value()).is_ok());
+            (void)waitForResponse(client, req_id++, IdeMsgType::DebugStateResp);
+
+            EvalRequest ereq;
+            ereq.code = keel::format("addpath('{}')", dbg_sub);
+            ASSERT_TRUE(client.send(encode_eval_req(req_id, ereq).value()).is_ok());
+            auto eval_msg = waitForResponse(client, req_id++, IdeMsgType::EvalResp);
+            auto eval_dec = decode_eval_resp(eval_msg.reply.bytes());
+            ASSERT_TRUE(eval_dec.is_ok());
+            EXPECT_TRUE(eval_dec.value().ok) << eval_dec.value().error_msg.c_str();
+            ASSERT_TRUE(eval_msg.search_path.has_value());
+            bool saw_dbg_sub = false;
+            for (keel::usize pi = 0u; pi < eval_msg.search_path->paths.size(); ++pi) {
+                if (keel::fs_same_file(dbg_sub.as_ref(), eval_msg.search_path->paths[pi].as_ref())) {
+                    saw_dbg_sub = true;
+                }
+            }
+            EXPECT_TRUE(saw_dbg_sub);
+
+            ResolveDefinitionRequest dreq;
+            dreq.code = keel::String::from("res = dbg_added_fn(5);\n");
+            dreq.script_file = dsreq.script_file.clone();
+            dreq.script_dir = root.clone();
+            dreq.symbol = keel::String::from("dbg_added_fn");
+            dreq.line = 1u;
+            dreq.col = 8u;
+            ASSERT_TRUE(client.send(encode_resolve_definition_req(req_id, dreq).value()).is_ok());
+            auto def_msg = waitForResponse(client, req_id++, IdeMsgType::ResolveDefinitionResp);
+            auto def_dec = decode_resolve_definition_resp(def_msg.reply.bytes());
+            ASSERT_TRUE(def_dec.is_ok());
+            EXPECT_EQ(def_dec.value().kind, DefinitionTargetKind::Location);
+            EXPECT_TRUE(keel::fs_same_file(def_dec.value().target_file.as_ref(), dbg_fn.as_ref()));
+
+            DebugStepRequest stop_req;
+            stop_req.action = WireDebugAction::Stop;
+            ASSERT_TRUE(client.send(encode_debug_step_req(req_id, stop_req).value()).is_ok());
+            (void)waitForResponse(client, req_id++, IdeMsgType::DebugStateResp);
+        }
+
+        // Restore CWD to original `root` before test cleanup
+        ASSERT_TRUE(client.send(encode_set_cwd_req(req_id, root.as_ref()).value()).is_ok());
+        (void)waitForResponse(client, req_id++, IdeMsgType::CwdResp);
+        keel::discard(keel::fs_remove_all(ext_proj.as_ref()));
+    }
+
+    // 13. Non-blocking ResolveDefinitionReq while long EvalReq is actively running on worker thread!
     {
         EvalRequest loop_req;
         loop_req.code = keel::String::from("busy_cnt = 0; while true; busy_cnt = busy_cnt + 1; end");

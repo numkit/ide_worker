@@ -18,7 +18,28 @@ struct SymbolResolverSnapshot {
     [[nodiscard]] SymbolResolverSnapshot clone() const;
 };
 
-[[nodiscard]] SymbolResolverSnapshot buildSymbolResolverSnapshot(const Engine& engine);
+[[nodiscard]] bool isSameOrSubpathNormalized(keel::StringRef parent_dir, keel::StringRef candidate_dir);
+
+void collectMatlabGenpathDirs(
+    keel::StringRef root_dir,
+    keel::Array<keel::String>& out_dirs,
+    keel::u32 max_depth = 6u,
+    keel::usize max_dirs = 256u
+);
+
+void invalidateMatlabGenpathCache() noexcept;
+
+void collectMatlabGenpathDirsCached(
+    keel::StringRef root_dir,
+    keel::Array<keel::String>& out_dirs,
+    keel::u32 max_depth = 6u,
+    keel::usize max_dirs = 256u
+);
+
+[[nodiscard]] SymbolResolverSnapshot buildSymbolResolverSnapshot(
+    const Engine& engine,
+    const SymbolResolverSnapshot* prev = nullptr
+);
 
 [[nodiscard]] ResolveDefinitionResponse resolveSymbolDefinition(
     const SymbolResolverSnapshot& snap,

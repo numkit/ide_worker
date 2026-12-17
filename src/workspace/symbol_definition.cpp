@@ -6,6 +6,8 @@
 #include <keel/exception.h>
 #include <keel/format.h>
 #include <keel/fs.h>
+#include <keel/sync.h>
+#include <keel/time.h>
 #include <numkit/engine/ast.hpp>
 #include <numkit/engine/lexer.hpp>
 #include <numkit/engine/parser.hpp>
@@ -26,7 +28,11 @@ SymbolResolverSnapshot SymbolResolverSnapshot::clone() const {
     return out;
 }
 
-SymbolResolverSnapshot buildSymbolResolverSnapshot(const Engine& engine) {
+SymbolResolverSnapshot buildSymbolResolverSnapshot(
+    const Engine& engine,
+    const SymbolResolverSnapshot* prev
+) {
+    keel::discard(prev);
     SymbolResolverSnapshot snap;
     snap.cwd = engine.cwd().clone();
     const auto& paths = engine.path();
@@ -60,6 +66,237 @@ SymbolResolverSnapshot buildSymbolResolverSnapshot(const Engine& engine) {
         }
     }
     return snap;
+}
+
+namespace {
+
+[[nodiscard]] bool pathEqAscii(keel::StringRef a, keel::StringRef b) noexcept {
+#ifdef _WIN32
+    return a.equals_ignore_ascii_case(b);
+#else
+    return a == b;
+#endif
+}
+
+[[nodiscard]] bool shouldSkipGenpathSubdir(keel::StringRef name) noexcept {
+    if (name.empty()) {
+        return true;
+    }
+    if (name[0u] == '.' || name[0u] == '+' || name[0u] == '@') {
+        return true;
+    }
+    return pathEqAscii(name, "private") ||
+           pathEqAscii(name, "node_modules") ||
+           pathEqAscii(name, "__pycache__") ||
+           pathEqAscii(name, "build") ||
+           pathEqAscii(name, "out");
+}
+
+[[nodiscard]] keel::String stripTrailingSlashesKeepRoot(keel::StringRef norm) {
+    keel::String out = keel::String::from(norm);
+    while (out.size() > 1u && out.back() == '/') {
+        if (out.size() == 3u && out[1u] == ':') {
+            break;
+        }
+        out.pop_back();
+    }
+    return out;
+}
+
+} // namespace
+
+bool isSameOrSubpathNormalized(keel::StringRef parent_dir, keel::StringRef candidate_dir) {
+    if (parent_dir.empty() || candidate_dir.empty()) {
+        return false;
+    }
+    const keel::String np = stripTrailingSlashesKeepRoot(keel::path_normalize(parent_dir).as_ref());
+    const keel::String nc = stripTrailingSlashesKeepRoot(keel::path_normalize(candidate_dir).as_ref());
+    if (pathEqAscii(np.as_ref(), nc.as_ref())) {
+        return true;
+    }
+    if (nc.size() <= np.size()) {
+        return false;
+    }
+    const keel::StringRef prefix = nc.as_ref().substr(0u, np.size());
+    if (!pathEqAscii(prefix, np.as_ref())) {
+        return false;
+    }
+    if (!np.empty() && np.back() == '/') {
+        return true;
+    }
+    return nc[np.size()] == '/';
+}
+
+void collectMatlabGenpathDirs(
+    keel::StringRef root_dir,
+    keel::Array<keel::String>& out_dirs,
+    keel::u32 max_depth,
+    keel::usize max_dirs
+) {
+    if (root_dir.empty() || out_dirs.size() >= max_dirs) {
+        return;
+    }
+    const keel::String root_norm = keel::path_normalize(root_dir);
+    if (!keel::fs_is_dir(root_norm.as_ref())) {
+        return;
+    }
+
+    auto pushUniqueDir = [&](keel::StringRef p) -> bool {
+        if (out_dirs.size() >= max_dirs) {
+            return false;
+        }
+        for (keel::usize i = 0u; i < out_dirs.size(); ++i) {
+            const keel::String a = stripTrailingSlashesKeepRoot(out_dirs[i].as_ref());
+            const keel::String b = stripTrailingSlashesKeepRoot(p);
+            if (pathEqAscii(a.as_ref(), b.as_ref())) {
+                return true;
+            }
+        }
+        out_dirs.push_back(keel::String::from(p));
+        return out_dirs.size() < max_dirs;
+    };
+
+    auto walk = [&](auto& self, keel::StringRef dir, keel::u32 depth) -> void {
+        if (!pushUniqueDir(dir) || depth >= max_depth) {
+            return;
+        }
+        keel::Array<keel::String> children;
+        keel::discard(keel::fs_read_dir(dir, [&](const keel::DirEntry& e) {
+            if (!e.is_dir || shouldSkipGenpathSubdir(e.name)) {
+                return true;
+            }
+            children.push_back(keel::path_normalize(e.full_path));
+            return children.size() < max_dirs;
+        }));
+        if (!children.empty()) {
+            keel::sort(children.begin(), children.end(), [](const keel::String& a, const keel::String& b) {
+                return a.as_ref() < b.as_ref();
+            });
+            for (keel::usize i = 0u; i < children.size() && out_dirs.size() < max_dirs; ++i) {
+                self(self, children[i].as_ref(), depth + 1u);
+            }
+        }
+    };
+
+    walk(walk, root_norm.as_ref(), 0u);
+}
+
+namespace {
+
+struct GenpathCacheEntry {
+    keel::String root_norm{};
+    keel::u32 max_depth = 0u;
+    keel::usize max_dirs = 0u;
+    keel::i64 root_mtime_ns = 0;
+    keel::u64 cached_at_ns = 0ULL;
+    keel::Array<keel::String> dirs{};
+};
+
+constexpr keel::usize kGenpathCacheCap = 8u;
+constexpr keel::u64 kGenpathCacheTtlNs = 1500ULL * 1000000ULL;
+
+keel::Mutex g_genpathCacheMutex;
+keel::Array<GenpathCacheEntry> g_genpathCache;
+
+void appendUniqueDirs(keel::Array<keel::String>& out_dirs, keel::ArrayRef<keel::String> more, keel::usize max_dirs) {
+    for (keel::usize i = 0u; i < more.size() && out_dirs.size() < max_dirs; ++i) {
+        const keel::String b = stripTrailingSlashesKeepRoot(more[i].as_ref());
+        bool dup = false;
+        for (keel::usize j = 0u; j < out_dirs.size(); ++j) {
+            const keel::String a = stripTrailingSlashesKeepRoot(out_dirs[j].as_ref());
+            if (pathEqAscii(a.as_ref(), b.as_ref())) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            out_dirs.push_back(more[i].clone());
+        }
+    }
+}
+
+} // namespace
+
+void invalidateMatlabGenpathCache() noexcept {
+    keel::LockGuard<keel::Mutex> lock(g_genpathCacheMutex);
+    g_genpathCache.clear();
+}
+
+void collectMatlabGenpathDirsCached(
+    keel::StringRef root_dir,
+    keel::Array<keel::String>& out_dirs,
+    keel::u32 max_depth,
+    keel::usize max_dirs
+) {
+    if (root_dir.empty() || out_dirs.size() >= max_dirs) {
+        return;
+    }
+    const keel::String root_norm = stripTrailingSlashesKeepRoot(keel::path_normalize(root_dir).as_ref());
+    const auto st = keel::fs_stat(root_norm.as_ref());
+    if (!st.is_ok() || !st.value().is_dir) {
+        return;
+    }
+    const keel::i64 mtime_ns = st.value().mtime_ns;
+    const keel::u64 now_ns = keel::monotonic_ns();
+
+    {
+        keel::LockGuard<keel::Mutex> lock(g_genpathCacheMutex);
+        for (keel::usize i = 0u; i < g_genpathCache.size(); ++i) {
+            const GenpathCacheEntry& e = g_genpathCache[i];
+            if (pathEqAscii(e.root_norm.as_ref(), root_norm.as_ref()) &&
+                e.max_depth == max_depth &&
+                e.max_dirs == max_dirs &&
+                e.root_mtime_ns == mtime_ns &&
+                now_ns >= e.cached_at_ns &&
+                (now_ns - e.cached_at_ns) <= kGenpathCacheTtlNs) {
+                appendUniqueDirs(out_dirs, e.dirs.as_ref(), max_dirs);
+                return;
+            }
+        }
+    }
+
+    keel::Array<keel::String> fresh;
+    collectMatlabGenpathDirs(root_norm.as_ref(), fresh, max_depth, max_dirs);
+    const keel::u64 store_ns = keel::monotonic_ns();
+
+    {
+        keel::LockGuard<keel::Mutex> lock(g_genpathCacheMutex);
+        keel::usize slot = keel::kInvalidIndex;
+        keel::usize oldest_slot = 0u;
+        keel::u64 oldest_ns = ~0ULL;
+        for (keel::usize i = 0u; i < g_genpathCache.size(); ++i) {
+            const GenpathCacheEntry& e = g_genpathCache[i];
+            if (pathEqAscii(e.root_norm.as_ref(), root_norm.as_ref()) &&
+                e.max_depth == max_depth &&
+                e.max_dirs == max_dirs) {
+                slot = i;
+                break;
+            }
+            if (e.cached_at_ns < oldest_ns) {
+                oldest_ns = e.cached_at_ns;
+                oldest_slot = i;
+            }
+        }
+        GenpathCacheEntry entry;
+        entry.root_norm = root_norm.clone();
+        entry.max_depth = max_depth;
+        entry.max_dirs = max_dirs;
+        entry.root_mtime_ns = mtime_ns;
+        entry.cached_at_ns = store_ns;
+        entry.dirs.reserve(fresh.size());
+        for (keel::usize i = 0u; i < fresh.size(); ++i) {
+            entry.dirs.push_back(fresh[i].clone());
+        }
+        if (slot != keel::kInvalidIndex) {
+            g_genpathCache[slot] = keel::move(entry);
+        } else if (g_genpathCache.size() < kGenpathCacheCap) {
+            g_genpathCache.push_back(keel::move(entry));
+        } else {
+            g_genpathCache[oldest_slot] = keel::move(entry);
+        }
+    }
+
+    appendUniqueDirs(out_dirs, fresh.as_ref(), max_dirs);
 }
 
 namespace {
@@ -111,13 +348,9 @@ namespace {
     if (a.empty() || b.empty()) {
         return false;
     }
-    const keel::String na = keel::path_normalize(a);
-    const keel::String nb = keel::path_normalize(b);
-#ifdef _WIN32
-    return na.as_ref().equals_ignore_ascii_case(nb.as_ref());
-#else
-    return na == nb;
-#endif
+    const keel::String na = stripTrailingSlashesKeepRoot(keel::path_normalize(a).as_ref());
+    const keel::String nb = stripTrailingSlashesKeepRoot(keel::path_normalize(b).as_ref());
+    return pathEqAscii(na.as_ref(), nb.as_ref());
 }
 
 [[nodiscard]] keel::String stripExtensionStem(keel::StringRef path_or_name) {
@@ -200,7 +433,7 @@ namespace {
     }
     for (keel::usize i = 0u; i < dirty_buffers.size(); ++i) {
         const WireOpenBuffer& buf = dirty_buffers[i];
-        if (!buf.file_path.empty() && samePathNormalized(buf.file_path.as_ref(), file_path)) {
+        if (!buf.file_path.empty() && buf.is_dirty && samePathNormalized(buf.file_path.as_ref(), file_path)) {
             out_content = buf.code.clone();
             if (out_from_dirty != nullptr) {
                 *out_from_dirty = true;
@@ -232,29 +465,507 @@ struct FileCandidate {
     keel::String content{};
 };
 
-[[nodiscard]] keel::Array<keel::String> collectSearchRoots(
-    keel::StringRef active_dir,
-    const SymbolResolverSnapshot& snap
-) {
-    keel::Array<keel::String> roots;
-    auto pushUniqueRoot = [&](keel::StringRef dir) {
-        if (dir.empty()) {
+void appendUniqueRoot(keel::Array<keel::String>& roots, keel::StringRef dir) {
+    if (dir.empty()) {
+        return;
+    }
+    const keel::String norm = keel::path_normalize(dir);
+    for (keel::usize i = 0u; i < roots.size(); ++i) {
+        if (samePathNormalized(roots[i].as_ref(), norm.as_ref())) {
             return;
         }
-        const keel::String norm = keel::path_normalize(dir);
-        for (keel::usize i = 0u; i < roots.size(); ++i) {
-            if (samePathNormalized(roots[i].as_ref(), norm.as_ref())) {
+    }
+    roots.push_back(norm.clone());
+}
+
+void appendUniqueRoots(keel::Array<keel::String>& roots, keel::ArrayRef<keel::String> more) {
+    for (keel::usize i = 0u; i < more.size(); ++i) {
+        appendUniqueRoot(roots, more[i].as_ref());
+    }
+}
+
+[[nodiscard]] bool isAddpathOptionToken(keel::StringRef s) noexcept {
+    return s == "-begin" || s == "-end" || s == "-frozen";
+}
+
+void appendSplitPathEntries(
+    keel::StringRef raw,
+    keel::StringRef base_dir,
+    bool resolve_relative,
+    keel::Array<keel::String>& out
+) {
+    if (raw.empty()) {
+        return;
+    }
+    const bool split_colon = (keel::fs_path_list_sep() == ':');
+    keel::usize start = 0u;
+    while (start <= raw.size()) {
+        keel::usize sep = raw.find(';', start);
+        if (split_colon) {
+            const keel::usize csep = raw.find(':', start);
+            if (csep != keel::kInvalidIndex && (sep == keel::kInvalidIndex || csep < sep)) {
+                sep = csep;
+            }
+        }
+        const keel::StringRef part = (sep == keel::kInvalidIndex)
+            ? raw.substr(start)
+            : raw.substr(start, sep - start);
+        if (!part.empty() && !isAddpathOptionToken(part)) {
+            if (resolve_relative && !base_dir.empty() && !keel::path_is_absolute(part)) {
+                out.push_back(keel::path_normalize(keel::path_join(base_dir, part).as_ref()));
+            } else {
+                out.push_back(keel::path_normalize(part));
+            }
+        }
+        if (sep == keel::kInvalidIndex) {
+            break;
+        }
+        start = sep + 1u;
+    }
+}
+
+/// Evaluates static MATLAB path expressions (`mfilename('fullpath')`, `fileparts`, `fullfile`,
+/// `genpath`, `pwd`, string vars) inside `ast` and appends `addpath(...)` directories to `io_dirs`.
+void extractStaticAddpathDirs(
+    const ASTNode* ast,
+    keel::StringRef script_file,
+    keel::StringRef script_dir,
+    keel::StringRef fallback_cwd,
+    keel::Array<keel::String>& io_dirs
+) {
+    if (ast == nullptr) {
+        return;
+    }
+    const keel::String base_dir = !script_dir.empty()
+        ? keel::path_normalize(script_dir)
+        : (!script_file.empty() && hasDirSeparator(script_file)
+            ? keel::path_normalize(keel::path_dirname(script_file))
+            : (!fallback_cwd.empty() ? keel::path_normalize(fallback_cwd) : keel::String{}));
+
+    const keel::String mfile_fullpath = [&]() -> keel::String {
+        keel::String joined;
+        if (!script_file.empty() && hasDirSeparator(script_file)) {
+            joined = keel::path_normalize(script_file);
+        } else if (!base_dir.empty()) {
+            const keel::StringRef fname = !script_file.empty() ? script_file : keel::StringRef("script.m");
+            joined = keel::path_normalize(keel::path_join(base_dir.as_ref(), fname));
+        } else {
+            return {};
+        }
+        const keel::StringRef ext = keel::path_extension(joined.as_ref());
+        if (!ext.empty() && (pathEqAscii(ext, ".m") || pathEqAscii(ext, ".nk"))) {
+            return keel::String::from(joined.as_ref().substr(0u, joined.size() - ext.size()));
+        }
+        return joined;
+    }();
+
+    struct StaticStrVar {
+        keel::String name{};
+        keel::String val{};
+
+        [[nodiscard]] StaticStrVar clone() const {
+            return StaticStrVar{name.clone(), val.clone()};
+        }
+    };
+
+    auto cloneVars = [](const keel::Array<StaticStrVar>& src) -> keel::Array<StaticStrVar> {
+        keel::Array<StaticStrVar> dst;
+        dst.reserve(src.size());
+        for (keel::usize i = 0u; i < src.size(); ++i) {
+            dst.push_back(src[i].clone());
+        }
+        return dst;
+    };
+
+    auto findVar = [](const keel::Array<StaticStrVar>& scope_vars, keel::StringRef name) noexcept -> keel::StringRef {
+        for (keel::usize i = 0u; i < scope_vars.size(); ++i) {
+            if (scope_vars[i].name.as_ref() == name) {
+                return scope_vars[i].val.as_ref();
+            }
+        }
+        return {};
+    };
+
+    auto setVar = [](keel::Array<StaticStrVar>& scope_vars, keel::StringRef name, keel::StringRef val, bool keep_if_nonempty) {
+        if (name.empty() || val.empty()) {
+            return;
+        }
+        for (keel::usize i = 0u; i < scope_vars.size(); ++i) {
+            if (scope_vars[i].name.as_ref() == name) {
+                if (!keep_if_nonempty || scope_vars[i].val.empty()) {
+                    scope_vars[i].val = keel::String::from(val);
+                }
                 return;
             }
         }
-        roots.push_back(norm.clone());
+        if (scope_vars.size() < 32u) {
+            scope_vars.push_back(StaticStrVar{keel::String::from(name), keel::String::from(val)});
+        }
     };
-    pushUniqueRoot(active_dir);
-    pushUniqueRoot(snap.cwd.as_ref());
-    for (keel::usize i = 0u; i < snap.search_paths.size(); ++i) {
-        pushUniqueRoot(snap.search_paths[i].as_ref());
-    }
-    return roots;
+
+    const keel::StringRef native_pathsep = (keel::fs_path_list_sep() == ';') ? ";" : ":";
+
+    auto evalExpr = [&](
+        auto& self,
+        const ASTNode* node,
+        const keel::Array<StaticStrVar>& scope_vars,
+        keel::Array<keel::String>& out,
+        keel::u32 depth
+    ) -> void {
+        if (node == nullptr || depth >= 16u) {
+            return;
+        }
+        switch (node->type) {
+        case NodeType::STRING_LITERAL:
+        case NodeType::DQSTRING_LITERAL:
+            appendSplitPathEntries(node->strValue.as_ref(), {}, false, out);
+            return;
+
+        case NodeType::IDENTIFIER: {
+            const keel::StringRef id = node->strValue.as_ref();
+            if (id == "pwd" || id == "cd") {
+                if (!base_dir.empty()) {
+                    out.push_back(base_dir.clone());
+                }
+            } else if (id == "filesep") {
+                out.push_back(keel::String::from("/"));
+            } else if (id == "pathsep") {
+                out.push_back(keel::String::from(native_pathsep));
+            } else if (id == "mfilename") {
+                if (!script_file.empty()) {
+                    out.push_back(stripExtensionStem(script_file));
+                }
+            } else {
+                const keel::StringRef bound = findVar(scope_vars, id);
+                if (!bound.empty()) {
+                    appendSplitPathEntries(bound, {}, false, out);
+                }
+            }
+            return;
+        }
+
+        case NodeType::CELL_INDEX: {
+            if (node->children.size() == 2u &&
+                node->children[0u] && node->children[0u]->type == NodeType::IDENTIFIER &&
+                node->children[1u] && node->children[1u]->type == NodeType::NUMBER_LITERAL &&
+                node->children[1u]->numValue == 1.0) {
+                const keel::StringRef bound = findVar(scope_vars, node->children[0u]->strValue.as_ref());
+                if (!bound.empty()) {
+                    appendSplitPathEntries(bound, {}, false, out);
+                }
+            }
+            return;
+        }
+
+        case NodeType::MATRIX_LITERAL: {
+            if (node->children.size() == 1u && node->children[0u]) {
+                const ASTNode* row = node->children[0u].get();
+                keel::String combined;
+                bool ok = !row->children.empty();
+                for (keel::usize i = 0u; i < row->children.size(); ++i) {
+                    keel::Array<keel::String> piece;
+                    self(self, row->children[i].get(), scope_vars, piece, depth + 1u);
+                    if (piece.size() != 1u) {
+                        ok = false;
+                        break;
+                    }
+                    combined.append(piece[0u].as_ref());
+                }
+                if (ok && !combined.empty()) {
+                    out.push_back(keel::path_normalize(combined.as_ref()));
+                }
+            }
+            return;
+        }
+
+        case NodeType::BINARY_OP: {
+            if (node->strValue == "+" && node->children.size() >= 2u) {
+                keel::Array<keel::String> lhs, rhs;
+                self(self, node->children[0u].get(), scope_vars, lhs, depth + 1u);
+                self(self, node->children[1u].get(), scope_vars, rhs, depth + 1u);
+                if (lhs.size() == 1u && rhs.size() == 1u) {
+                    keel::String joined = lhs[0u].clone();
+                    joined.append(rhs[0u].as_ref());
+                    out.push_back(keel::path_normalize(joined.as_ref()));
+                }
+            }
+            return;
+        }
+
+        case NodeType::CALL: {
+            if (node->children.empty() || !node->children[0u] || node->children[0u]->type != NodeType::IDENTIFIER) {
+                return;
+            }
+            const keel::StringRef fn = node->children[0u]->strValue.as_ref();
+            if (fn == "mfilename") {
+                if (node->children.size() >= 2u && node->children[1u] &&
+                    (node->children[1u]->type == NodeType::STRING_LITERAL || node->children[1u]->type == NodeType::DQSTRING_LITERAL) &&
+                    pathEqAscii(node->children[1u]->strValue.as_ref(), "fullpath")) {
+                    if (!mfile_fullpath.empty()) {
+                        out.push_back(mfile_fullpath.clone());
+                    }
+                } else if (!script_file.empty()) {
+                    out.push_back(stripExtensionStem(script_file));
+                }
+                return;
+            }
+            if (fn == "pwd") {
+                if (!base_dir.empty()) {
+                    out.push_back(base_dir.clone());
+                }
+                return;
+            }
+            if (fn == "filesep") {
+                out.push_back(keel::String::from("/"));
+                return;
+            }
+            if (fn == "pathsep") {
+                out.push_back(keel::String::from(native_pathsep));
+                return;
+            }
+            if (fn == "fileparts") {
+                if (node->children.size() >= 2u) {
+                    keel::Array<keel::String> inner;
+                    self(self, node->children[1u].get(), scope_vars, inner, depth + 1u);
+                    if (!inner.empty() && !inner[0u].empty()) {
+                        const keel::StringRef dir = keel::path_dirname(inner[0u].as_ref());
+                        if (!dir.empty()) {
+                            out.push_back(keel::path_normalize(dir));
+                        }
+                    }
+                }
+                return;
+            }
+            if (fn == "fullfile") {
+                keel::String acc;
+                bool ok = node->children.size() >= 2u;
+                for (keel::usize i = 1u; i < node->children.size(); ++i) {
+                    keel::Array<keel::String> seg;
+                    self(self, node->children[i].get(), scope_vars, seg, depth + 1u);
+                    if (seg.size() != 1u || seg[0u].empty()) {
+                        ok = false;
+                        break;
+                    }
+                    acc = acc.empty() ? seg[0u].clone() : keel::path_join(acc.as_ref(), seg[0u].as_ref());
+                }
+                if (ok && !acc.empty()) {
+                    out.push_back(keel::path_normalize(acc.as_ref()));
+                }
+                return;
+            }
+            if (fn == "genpath") {
+                keel::Array<keel::String> roots;
+                if (node->children.size() >= 2u) {
+                    self(self, node->children[1u].get(), scope_vars, roots, depth + 1u);
+                } else if (!base_dir.empty()) {
+                    roots.push_back(base_dir.clone());
+                }
+                for (keel::usize i = 0u; i < roots.size(); ++i) {
+                    const keel::String resolved = (!base_dir.empty() && !keel::path_is_absolute(roots[i].as_ref()))
+                        ? keel::path_normalize(keel::path_join(base_dir.as_ref(), roots[i].as_ref()).as_ref())
+                        : keel::path_normalize(roots[i].as_ref());
+                    collectMatlabGenpathDirsCached(resolved.as_ref(), out);
+                }
+                return;
+            }
+            return;
+        }
+
+        default:
+            return;
+        }
+    };
+
+    auto pushAddpathDirs = [&](keel::ArrayRef<keel::String> dirs) {
+        for (keel::usize i = 0u; i < dirs.size(); ++i) {
+            const keel::StringRef d = dirs[i].as_ref();
+            if (d.empty() || isAddpathOptionToken(d)) {
+                continue;
+            }
+            if (!base_dir.empty() && !keel::path_is_absolute(d)) {
+                appendUniqueRoot(io_dirs, keel::path_join(base_dir.as_ref(), d).as_ref());
+            } else {
+                appendUniqueRoot(io_dirs, d);
+            }
+        }
+    };
+
+    auto collectLoopStringItems = [&](
+        const ASTNode* range_expr,
+        const keel::Array<StaticStrVar>& scope_vars,
+        keel::Array<keel::String>& out_items
+    ) {
+        if (range_expr == nullptr) {
+            return;
+        }
+        const bool is_cell = (range_expr->type == NodeType::CELL_LITERAL);
+        const bool is_mat = (range_expr->type == NodeType::MATRIX_LITERAL);
+        if (!is_cell && !is_mat) {
+            return;
+        }
+        constexpr keel::usize kMaxLoopItems = 16u;
+        auto pushElem = [&](const ASTNode* elem) {
+            if (elem == nullptr || out_items.size() >= kMaxLoopItems) {
+                return;
+            }
+            if (is_mat && elem->type != NodeType::DQSTRING_LITERAL) {
+                return;
+            }
+            keel::Array<keel::String> vals;
+            evalExpr(evalExpr, elem, scope_vars, vals, 0u);
+            if (vals.size() == 1u && !vals[0u].empty()) {
+                out_items.push_back(keel::move(vals[0u]));
+            }
+        };
+        for (keel::usize r = 0u; r < range_expr->children.size() && out_items.size() < kMaxLoopItems; ++r) {
+            const ASTNode* row = range_expr->children[r].get();
+            if (row == nullptr) {
+                continue;
+            }
+            if (row->type == NodeType::BLOCK) {
+                for (keel::usize c = 0u; c < row->children.size() && out_items.size() < kMaxLoopItems; ++c) {
+                    pushElem(row->children[c].get());
+                }
+            } else {
+                pushElem(row);
+            }
+        }
+    };
+
+    auto walkStmts = [&](
+        auto& self,
+        const ASTNode* node,
+        keel::Array<StaticStrVar>& scope_vars,
+        bool in_conditional,
+        bool inside_function
+    ) -> void {
+        if (node == nullptr) {
+            return;
+        }
+        switch (node->type) {
+        case NodeType::FUNCTION_DEF: {
+            keel::Array<StaticStrVar> fn_vars = inside_function ? cloneVars(scope_vars) : keel::Array<StaticStrVar>{};
+            for (keel::usize i = 0u; i < node->children.size(); ++i) {
+                self(self, node->children[i].get(), fn_vars, false, true);
+            }
+            return;
+        }
+
+        case NodeType::CLASSDEF_DEF:
+            for (keel::usize i = 0u; i < node->children.size(); ++i) {
+                const ASTNode* ch = node->children[i].get();
+                if (ch != nullptr && ch->type == NodeType::FUNCTION_DEF) {
+                    keel::Array<StaticStrVar> fn_vars;
+                    self(self, ch, fn_vars, false, true);
+                }
+            }
+            return;
+
+        case NodeType::BLOCK:
+            for (keel::usize i = 0u; i < node->children.size(); ++i) {
+                self(self, node->children[i].get(), scope_vars, in_conditional, inside_function);
+            }
+            return;
+
+        case NodeType::EXPR_STMT:
+            if (!node->children.empty()) {
+                self(self, node->children[0u].get(), scope_vars, in_conditional, inside_function);
+            }
+            return;
+
+        case NodeType::ASSIGN:
+            if (node->children.size() >= 2u && node->children[0u] &&
+                node->children[0u]->type == NodeType::IDENTIFIER) {
+                keel::Array<keel::String> vals;
+                evalExpr(evalExpr, node->children[1u].get(), scope_vars, vals, 0u);
+                if (vals.size() == 1u && !vals[0u].empty()) {
+                    setVar(scope_vars, node->children[0u]->strValue.as_ref(), vals[0u].as_ref(), in_conditional);
+                }
+            }
+            return;
+
+        case NodeType::MULTI_ASSIGN:
+            if (!node->returnNames.empty() && !node->children.empty() &&
+                node->children[0u] && node->children[0u]->type == NodeType::CALL &&
+                !node->children[0u]->children.empty() && node->children[0u]->children[0u] &&
+                node->children[0u]->children[0u]->type == NodeType::IDENTIFIER &&
+                node->children[0u]->children[0u]->strValue == "fileparts") {
+                keel::Array<keel::String> vals;
+                evalExpr(evalExpr, node->children[0u].get(), scope_vars, vals, 0u);
+                if (vals.size() == 1u && !vals[0u].empty()) {
+                    setVar(scope_vars, node->returnNames[0u].as_ref(), vals[0u].as_ref(), in_conditional);
+                }
+            }
+            return;
+
+        case NodeType::CALL:
+            if (!node->children.empty() && node->children[0u] &&
+                node->children[0u]->type == NodeType::IDENTIFIER &&
+                node->children[0u]->strValue == "addpath") {
+                for (keel::usize a = 1u; a < node->children.size(); ++a) {
+                    keel::Array<keel::String> dirs;
+                    evalExpr(evalExpr, node->children[a].get(), scope_vars, dirs, 0u);
+                    pushAddpathDirs(dirs.as_ref());
+                }
+            }
+            return;
+
+        case NodeType::COMMAND_CALL:
+            if (node->strValue == "addpath") {
+                for (keel::usize a = 0u; a < node->children.size(); ++a) {
+                    if (!node->children[a]) {
+                        continue;
+                    }
+                    keel::Array<keel::String> dirs;
+                    appendSplitPathEntries(node->children[a]->strValue.as_ref(), {}, false, dirs);
+                    pushAddpathDirs(dirs.as_ref());
+                }
+            }
+            return;
+
+        case NodeType::IF_STMT:
+        case NodeType::SWITCH_STMT:
+            for (keel::usize i = 0u; i < node->branches.size(); ++i) {
+                self(self, node->branches[i].body.get(), scope_vars, true, inside_function);
+            }
+            self(self, node->elseBranch.get(), scope_vars, true, inside_function);
+            return;
+
+        case NodeType::WHILE_STMT:
+            for (keel::usize i = 1u; i < node->children.size(); ++i) {
+                self(self, node->children[i].get(), scope_vars, true, inside_function);
+            }
+            return;
+
+        case NodeType::FOR_STMT:
+            if (node->children.size() >= 2u) {
+                keel::Array<keel::String> loop_items;
+                collectLoopStringItems(node->children[0u].get(), scope_vars, loop_items);
+                if (!loop_items.empty() && !node->strValue.empty()) {
+                    for (keel::usize i = 0u; i < loop_items.size(); ++i) {
+                        keel::Array<StaticStrVar> iter_vars = cloneVars(scope_vars);
+                        setVar(iter_vars, node->strValue.as_ref(), loop_items[i].as_ref(), /*keep_if_nonempty=*/false);
+                        self(self, node->children[1u].get(), iter_vars, false, inside_function);
+                    }
+                } else {
+                    self(self, node->children[1u].get(), scope_vars, true, inside_function);
+                }
+            }
+            return;
+
+        case NodeType::TRY_STMT:
+            for (keel::usize i = 0u; i < node->children.size(); ++i) {
+                self(self, node->children[i].get(), scope_vars, true, inside_function);
+            }
+            return;
+
+        default:
+            return;
+        }
+    };
+
+    keel::Array<StaticStrVar> top_vars;
+    walkStmts(walkStmts, ast, top_vars, false, false);
 }
 
 [[nodiscard]] bool tryOpenRelPathInRoots(
@@ -285,41 +996,45 @@ struct FileCandidate {
 
 [[nodiscard]] bool findExternalMFile(
     keel::StringRef stem,
-    keel::StringRef active_dir,
-    const SymbolResolverSnapshot& snap,
-    keel::ArrayRef<WireOpenBuffer> dirty_buffers,
+    keel::ArrayRef<keel::String> roots,
+    bool check_private_in_first_root,
+    keel::ArrayRef<WireOpenBuffer> open_buffers,
+    bool check_dirty_or_untitled_tabs,
+    bool check_clean_saved_tabs,
     FileCandidate& out
 ) {
     if (stem.empty()) {
         return false;
     }
-    const keel::Array<keel::String> roots = collectSearchRoots(active_dir, snap);
     const keel::String plain_rel = keel::format("{}.m", stem);
-    if (tryOpenRelPathInRoots(roots.as_ref(), plain_rel.as_ref(), true, stem, dirty_buffers, out)) {
+    if (tryOpenRelPathInRoots(roots, plain_rel.as_ref(), check_private_in_first_root, stem, open_buffers, out)) {
         return true;
     }
     const keel::String cls_rel = keel::format("@{}/{}.m", stem, stem);
-    if (tryOpenRelPathInRoots(roots.as_ref(), cls_rel.as_ref(), false, {}, dirty_buffers, out)) {
+    if (tryOpenRelPathInRoots(roots, cls_rel.as_ref(), false, {}, open_buffers, out)) {
         return true;
     }
 
-    // Also resolve unsaved open tabs (e.g. `helper.m` or untitled tabs) matching `stem`.
-    for (keel::usize i = 0u; i < dirty_buffers.size(); ++i) {
-        const WireOpenBuffer& buf = dirty_buffers[i];
-        const keel::StringRef id_str = !buf.file_path.empty() ? buf.file_path.as_ref() : buf.title.as_ref();
-        if (id_str.empty()) {
-            continue;
-        }
-        const keel::String buf_stem = stripExtensionStem(id_str);
-#ifdef _WIN32
-        const bool stem_match = buf_stem.as_ref().equals_ignore_ascii_case(stem);
-#else
-        const bool stem_match = (buf_stem.as_ref() == stem);
-#endif
-        if (stem_match) {
-            out.path = keel::String::from(id_str);
-            out.content = buf.code.clone();
-            return true;
+    if (check_dirty_or_untitled_tabs || check_clean_saved_tabs) {
+        for (keel::usize i = 0u; i < open_buffers.size(); ++i) {
+            const WireOpenBuffer& buf = open_buffers[i];
+            const bool is_dirty_or_untitled = buf.is_dirty || buf.file_path.empty();
+            if (is_dirty_or_untitled && !check_dirty_or_untitled_tabs) {
+                continue;
+            }
+            if (!is_dirty_or_untitled && !check_clean_saved_tabs) {
+                continue;
+            }
+            const keel::StringRef id_str = !buf.file_path.empty() ? buf.file_path.as_ref() : buf.title.as_ref();
+            if (id_str.empty()) {
+                continue;
+            }
+            const keel::String buf_stem = stripExtensionStem(id_str);
+            if (pathEqAscii(buf_stem.as_ref(), stem)) {
+                out.path = keel::String::from(id_str);
+                out.content = buf.code.clone();
+                return true;
+            }
         }
     }
     return false;
@@ -1151,8 +1866,8 @@ void collectEnclosingScopes(
 
 [[nodiscard]] bool findClassFileByQualifiedName(
     keel::StringRef qualified_class,
-    keel::StringRef active_dir,
-    const SymbolResolverSnapshot& snap,
+    keel::ArrayRef<keel::String> roots,
+    bool check_private_in_first_root,
     keel::ArrayRef<WireOpenBuffer> dirty_buffers,
     FileCandidate& out_file,
     keel::StringRef* out_leaf = nullptr
@@ -1179,22 +1894,29 @@ void collectEnclosingScopes(
         *out_leaf = leaf_class;
     }
 
-    const keel::Array<keel::String> roots = collectSearchRoots(active_dir, snap);
     const keel::String pkg_dir = buildPackageRelDir(pkg_parts.as_ref());
     if (pkg_dir.empty()) {
-        return findExternalMFile(leaf_class, active_dir, snap, dirty_buffers, out_file);
+        return findExternalMFile(
+            leaf_class,
+            roots,
+            check_private_in_first_root,
+            dirty_buffers,
+            check_private_in_first_root,
+            false,
+            out_file
+        );
     }
     const keel::String rel1 = keel::format("{}/{}.m", pkg_dir, leaf_class);
     const keel::String rel2 = keel::format("{}/@{}/{}.m", pkg_dir, leaf_class, leaf_class);
-    return tryOpenRelPathInRoots(roots.as_ref(), rel1.as_ref(), false, {}, dirty_buffers, out_file) ||
-           tryOpenRelPathInRoots(roots.as_ref(), rel2.as_ref(), false, {}, dirty_buffers, out_file);
+    return tryOpenRelPathInRoots(roots, rel1.as_ref(), false, {}, dirty_buffers, out_file) ||
+           tryOpenRelPathInRoots(roots, rel2.as_ref(), false, {}, dirty_buffers, out_file);
 }
 
 [[nodiscard]] bool findClassFileAndResolveMember(
     keel::StringRef qualified_class,
     keel::StringRef member_name,
-    keel::StringRef active_dir,
-    const SymbolResolverSnapshot& snap,
+    keel::ArrayRef<keel::String> roots,
+    bool check_private_in_first_root,
     keel::ArrayRef<WireOpenBuffer> dirty_buffers,
     ResolveDefinitionResponse& out,
     keel::u32 depth = 0u
@@ -1219,7 +1941,6 @@ void collectEnclosingScopes(
         return false;
     }
 
-    const keel::Array<keel::String> roots = collectSearchRoots(active_dir, snap);
     const keel::String pkg_dir = buildPackageRelDir(pkg_parts.as_ref());
 
     // 1. Standalone method file inside `@ClassName/member.m` (or `+pkg/@ClassName/member.m`)
@@ -1228,7 +1949,7 @@ void collectEnclosingScopes(
         const keel::String method_rel = pkg_dir.empty()
             ? keel::format("@{}/{}.m", leaf_class, member_name)
             : keel::format("{}/@{}/{}.m", pkg_dir, leaf_class, member_name);
-        if (tryOpenRelPathInRoots(roots.as_ref(), method_rel.as_ref(), false, {}, dirty_buffers, method_file)) {
+        if (tryOpenRelPathInRoots(roots, method_rel.as_ref(), false, {}, dirty_buffers, method_file)) {
             const LineCol lc = inspectMFileLanding(method_file.content.as_ref());
             out.kind = DefinitionTargetKind::Location;
             out.target_file = keel::move(method_file.path);
@@ -1241,7 +1962,7 @@ void collectEnclosingScopes(
 
     // 2. Classdef file (`ClassName.m`, `@ClassName/ClassName.m`, or under `+pkg/`)
     FileCandidate cls_file;
-    if (!findClassFileByQualifiedName(qualified_class, active_dir, snap, dirty_buffers, cls_file)) {
+    if (!findClassFileByQualifiedName(qualified_class, roots, check_private_in_first_root, dirty_buffers, cls_file)) {
         return false;
     }
 
@@ -1263,8 +1984,8 @@ void collectEnclosingScopes(
         if (findClassFileAndResolveMember(
                 cls->paramNames[bi].as_ref(),
                 member_name,
-                active_dir,
-                snap,
+                roots,
+                check_private_in_first_root,
                 dirty_buffers,
                 out,
                 depth + 1u
@@ -1638,6 +2359,60 @@ ResolveDefinitionResponse resolveSymbolDefinition(
         collectEnclosingScopes(ast.get(), q_line, total_lines, scopes);
     }
 
+    // 3. Build deterministic primary roots:
+    //    `[active_dir, snap.cwd, snap.search_paths..., static addpath/genpath in active file & open tabs]`.
+    keel::Array<keel::String> primary_roots;
+    appendUniqueRoot(primary_roots, active_dir.as_ref());
+    appendUniqueRoot(primary_roots, snap.cwd.as_ref());
+    appendUniqueRoots(primary_roots, snap.search_paths.as_ref());
+    if (ast) {
+        extractStaticAddpathDirs(ast.get(), req.script_file.as_ref(), active_dir.as_ref(), snap.cwd.as_ref(), primary_roots);
+    }
+    for (keel::usize i = 0u; i < req.dirty_buffers.size(); ++i) {
+        const WireOpenBuffer& buf = req.dirty_buffers[i];
+        if (buf.code.as_ref().find("addpath") == keel::kInvalidIndex) {
+            continue;
+        }
+        const keel::StringRef buf_dir = !buf.file_path.empty() && hasDirSeparator(buf.file_path.as_ref())
+            ? keel::path_dirname(buf.file_path.as_ref())
+            : active_dir.as_ref();
+        const keel::Array<Token> buf_toks = tokenizeSafe(buf.code.as_ref());
+        const ASTNodePtr buf_ast = parseTokensSafe(buf_toks.as_ref(), /*allow_prefix_recovery=*/true);
+        if (buf_ast) {
+            const keel::StringRef buf_file = !buf.file_path.empty() ? buf.file_path.as_ref() : buf.title.as_ref();
+            extractStaticAddpathDirs(buf_ast.get(), buf_file, buf_dir, snap.cwd.as_ref(), primary_roots);
+        }
+    }
+
+    // Lazily constructed project workspace subtree fallback (`cwd` subtree + strictly downward `active_dir` subtree).
+    keel::Array<keel::String> fallback_roots;
+    bool fallback_built = false;
+    auto getFallbackRoots = [&]() -> keel::ArrayRef<keel::String> {
+        if (!fallback_built) {
+            fallback_built = true;
+            keel::Array<keel::String> candidates;
+            if (!snap.cwd.empty()) {
+                collectMatlabGenpathDirsCached(snap.cwd.as_ref(), candidates);
+            }
+            if (!active_dir.empty() && !isSameOrSubpathNormalized(snap.cwd.as_ref(), active_dir.as_ref())) {
+                collectMatlabGenpathDirsCached(active_dir.as_ref(), candidates);
+            }
+            for (keel::usize i = 0u; i < candidates.size(); ++i) {
+                bool dup = false;
+                for (keel::usize j = 0u; j < primary_roots.size(); ++j) {
+                    if (samePathNormalized(candidates[i].as_ref(), primary_roots[j].as_ref())) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    fallback_roots.push_back(candidates[i].clone());
+                }
+            }
+        }
+        return fallback_roots.as_ref();
+    };
+
     // ── Case 0: Superclass-qualified call (`obj@Base(...)` or `method@Base(obj, ...)`) ──
     if (!is_member_segment && target_compact_idx != keel::kInvalidIndex &&
         target_compact_idx + 2u < compact_to_raw.size() &&
@@ -1679,8 +2454,16 @@ ResolveDefinitionResponse resolveSymbolDefinition(
         if (findClassFileAndResolveMember(
                 qual_base.as_ref(),
                 desired_member,
-                active_dir.as_ref(),
-                snap,
+                primary_roots.as_ref(),
+                true,
+                req.dirty_buffers.as_ref(),
+                sup_res
+            ) ||
+            findClassFileAndResolveMember(
+                qual_base.as_ref(),
+                desired_member,
+                getFallbackRoots(),
+                false,
                 req.dirty_buffers.as_ref(),
                 sup_res
             )) {
@@ -1690,8 +2473,15 @@ ResolveDefinitionResponse resolveSymbolDefinition(
             FileCandidate sup_file;
             if (findClassFileByQualifiedName(
                     qual_base.as_ref(),
-                    active_dir.as_ref(),
-                    snap,
+                    primary_roots.as_ref(),
+                    true,
+                    req.dirty_buffers.as_ref(),
+                    sup_file
+                ) ||
+                findClassFileByQualifiedName(
+                    qual_base.as_ref(),
+                    getFallbackRoots(),
+                    false,
                     req.dirty_buffers.as_ref(),
                     sup_file
                 )) {
@@ -1719,8 +2509,16 @@ ResolveDefinitionResponse resolveSymbolDefinition(
                     if (findClassFileAndResolveMember(
                             cls->paramNames[bi].as_ref(),
                             target_sym,
-                            active_dir.as_ref(),
-                            snap,
+                            primary_roots.as_ref(),
+                            true,
+                            req.dirty_buffers.as_ref(),
+                            sup_res
+                        ) ||
+                        findClassFileAndResolveMember(
+                            cls->paramNames[bi].as_ref(),
+                            target_sym,
+                            getFallbackRoots(),
+                            false,
                             req.dirty_buffers.as_ref(),
                             sup_res
                         )) {
@@ -1732,7 +2530,6 @@ ResolveDefinitionResponse resolveSymbolDefinition(
 
         if (!has_expr_receiver && chain.size() >= 2u) {
             if (!had_subscript) {
-                const keel::Array<keel::String> roots = collectSearchRoots(active_dir.as_ref(), snap);
                 keel::ArrayRef<keel::String> pkg_segs(chain.data(), chain.size() - 1u);
                 const keel::String pkg_dir = buildPackageRelDir(pkg_segs);
 
@@ -1741,8 +2538,8 @@ ResolveDefinitionResponse resolveSymbolDefinition(
                     FileCandidate pkg_file;
                     const keel::String rel1 = keel::format("{}/{}.m", pkg_dir, target_sym);
                     const keel::String rel2 = keel::format("{}/@{}/{}.m", pkg_dir, target_sym, target_sym);
-                    if (tryOpenRelPathInRoots(roots.as_ref(), rel1.as_ref(), false, {}, req.dirty_buffers.as_ref(), pkg_file) ||
-                        tryOpenRelPathInRoots(roots.as_ref(), rel2.as_ref(), false, {}, req.dirty_buffers.as_ref(), pkg_file)) {
+                    if (tryOpenRelPathInRoots(primary_roots.as_ref(), rel1.as_ref(), false, {}, req.dirty_buffers.as_ref(), pkg_file) ||
+                        tryOpenRelPathInRoots(primary_roots.as_ref(), rel2.as_ref(), false, {}, req.dirty_buffers.as_ref(), pkg_file)) {
                         const LineCol lc = inspectMFileLanding(pkg_file.content.as_ref(), target_sym);
                         return makeLocationResp(pkg_file.path.as_ref(), lc, target_sym);
                     }
@@ -1768,8 +2565,8 @@ ResolveDefinitionResponse resolveSymbolDefinition(
                                 if (findClassFileAndResolveMember(
                                         local_cls->paramNames[bi].as_ref(),
                                         target_sym,
-                                        active_dir.as_ref(),
-                                        snap,
+                                        primary_roots.as_ref(),
+                                        true,
                                         req.dirty_buffers.as_ref(),
                                         sup_res
                                     )) {
@@ -1782,8 +2579,8 @@ ResolveDefinitionResponse resolveSymbolDefinition(
                     if (findClassFileAndResolveMember(
                             owner_cls.as_ref(),
                             target_sym,
-                            active_dir.as_ref(),
-                            snap,
+                            primary_roots.as_ref(),
+                            true,
                             req.dirty_buffers.as_ref(),
                             cls_mem
                         )) {
@@ -1821,8 +2618,16 @@ ResolveDefinitionResponse resolveSymbolDefinition(
                     if (findClassFileAndResolveMember(
                             ctor_name.as_ref(),
                             target_sym,
-                            active_dir.as_ref(),
-                            snap,
+                            primary_roots.as_ref(),
+                            true,
+                            req.dirty_buffers.as_ref(),
+                            ctor_mem
+                        ) ||
+                        findClassFileAndResolveMember(
+                            ctor_name.as_ref(),
+                            target_sym,
+                            getFallbackRoots(),
+                            false,
                             req.dirty_buffers.as_ref(),
                             ctor_mem
                         )) {
@@ -1868,6 +2673,39 @@ ResolveDefinitionResponse resolveSymbolDefinition(
                     out.kind = DefinitionTargetKind::Builtin;
                     out.symbol_display = keel::move(joined);
                     return out;
+                }
+
+                // 2f. Package/class fallback inside cached project subtree
+                const keel::ArrayRef<keel::String> fb = getFallbackRoots();
+                if (!fb.empty()) {
+                    keel::ArrayRef<keel::String> pkg_segs(chain.data(), chain.size() - 1u);
+                    const keel::String pkg_dir = buildPackageRelDir(pkg_segs);
+                    FileCandidate pkg_file;
+                    const keel::String rel1 = keel::format("{}/{}.m", pkg_dir, target_sym);
+                    const keel::String rel2 = keel::format("{}/@{}/{}.m", pkg_dir, target_sym, target_sym);
+                    if (tryOpenRelPathInRoots(fb, rel1.as_ref(), false, {}, req.dirty_buffers.as_ref(), pkg_file) ||
+                        tryOpenRelPathInRoots(fb, rel2.as_ref(), false, {}, req.dirty_buffers.as_ref(), pkg_file)) {
+                        const LineCol lc = inspectMFileLanding(pkg_file.content.as_ref(), target_sym);
+                        return makeLocationResp(pkg_file.path.as_ref(), lc, target_sym);
+                    }
+                    keel::String owner_cls;
+                    for (keel::usize i = 0u; i + 1u < chain.size(); ++i) {
+                        if (!owner_cls.empty()) {
+                            owner_cls.push_back('.');
+                        }
+                        owner_cls.append(chain[i].as_ref());
+                    }
+                    ResolveDefinitionResponse cls_mem;
+                    if (findClassFileAndResolveMember(
+                            owner_cls.as_ref(),
+                            target_sym,
+                            fb,
+                            false,
+                            req.dirty_buffers.as_ref(),
+                            cls_mem
+                        )) {
+                        return cls_mem;
+                    }
                 }
             }
         }
@@ -1940,18 +2778,40 @@ ResolveDefinitionResponse resolveSymbolDefinition(
         return makeLocationResp({}, local_fn, target_sym);
     }
 
-    // 4. External `.m` files and unsaved open buffers (`private/`, `active_dir`, `cwd`, `path()`)
+    // 4. Primary roots: `private/`, `active_dir`, `cwd`, `engine.path()`, static AST `addpath/genpath`, dirty/untitled tabs
     FileCandidate ext_file;
-    if (findExternalMFile(target_sym, active_dir.as_ref(), snap, req.dirty_buffers.as_ref(), ext_file)) {
+    if (findExternalMFile(
+            target_sym,
+            primary_roots.as_ref(),
+            true,
+            req.dirty_buffers.as_ref(),
+            true,
+            false,
+            ext_file
+        )) {
         const LineCol lc = inspectMFileLanding(ext_file.content.as_ref(), target_sym);
         return makeLocationResp(ext_file.path.as_ref(), lc, target_sym);
     }
 
-    // 5. Built-in registered function without `.m` source
+    // 5. Built-in registered function without `.m` source (beats un-added subfolder index)
     if (isBuiltinSymbol(snap, target_sym)) {
         out.kind = DefinitionTargetKind::Builtin;
         out.symbol_display = keel::String::from(target_sym);
         return out;
+    }
+
+    // 6. Workspace subtree fallback (`cwd` genpath subtree + strictly downward `active_dir` subtree + clean open tabs)
+    if (findExternalMFile(
+            target_sym,
+            getFallbackRoots(),
+            false,
+            req.dirty_buffers.as_ref(),
+            false,
+            true,
+            ext_file
+        )) {
+        const LineCol lc = inspectMFileLanding(ext_file.content.as_ref(), target_sym);
+        return makeLocationResp(ext_file.path.as_ref(), lc, target_sym);
     }
 
     // 6. Fallback: variable first assigned below a call/index site `arr(i)` -> ... -> `arr = ...`

@@ -7,6 +7,7 @@
 
 #include <keel/exception.h>
 #include <keel/format.h>
+#include <keel/fs.h>
 #include <keel/math.h>
 #include <numkit/graphics/library.hpp>
 
@@ -26,7 +27,9 @@ IdeSession::Impl::~Impl() {
 }
 
 void IdeSession::Impl::refreshResolverSnapshot() {
-    SymbolResolverSnapshot next = buildSymbolResolverSnapshot(engine_);
+    invalidateMatlabGenpathCache();
+    const SymbolResolverSnapshot prev = copyResolverSnapshot();
+    SymbolResolverSnapshot next = buildSymbolResolverSnapshot(engine_, &prev);
     keel::LockGuard<keel::Mutex> lock(resolverSnapMutex_);
     resolverSnap_ = keel::move(next);
 }
@@ -34,6 +37,71 @@ void IdeSession::Impl::refreshResolverSnapshot() {
 SymbolResolverSnapshot IdeSession::Impl::copyResolverSnapshot() const {
     keel::LockGuard<keel::Mutex> lock(resolverSnapMutex_);
     return resolverSnap_.clone();
+}
+
+keel::Array<keel::String> IdeSession::Impl::snapshotEngineSearchPath() const {
+    const auto& src = engine_.path();
+    keel::Array<keel::String> out;
+    out.reserve(src.size());
+    for (keel::usize i = 0u; i < src.size(); ++i) {
+        out.push_back(src[i].clone());
+    }
+    return out;
+}
+
+void IdeSession::Impl::pushSearchPath(
+    keel::u32 req_id,
+    bool ok,
+    keel::StringRef err_msg,
+    keel::ipc::IpcChannel& channel,
+    bool broadcast_others
+) {
+    SearchPathResponse resp;
+    resp.ok = ok;
+    resp.error_msg = keel::String::from(err_msg);
+    resp.paths = snapshotEngineSearchPath();
+
+    if (req_id == 0u) {
+        auto f = encode_search_path_resp(0u, resp);
+        if (f.is_ok()) {
+            if (activeHub_) {
+                broadcastFrame(f.value(), nullptr);
+            } else {
+                keel::discard(channel.send(f.value()));
+            }
+        }
+        return;
+    }
+
+    auto f = encode_search_path_resp(req_id, resp);
+    if (f.is_ok()) {
+        keel::discard(channel.send(f.value()));
+    }
+    if (broadcast_others && activeHub_) {
+        auto bf = encode_search_path_resp(0u, resp);
+        if (bf.is_ok()) {
+            broadcastFrame(bf.value(), &channel);
+        }
+    }
+}
+
+void IdeSession::Impl::pushSearchPathIfChanged(
+    keel::ArrayRef<keel::String> prev_paths,
+    keel::ipc::IpcChannel& channel
+) {
+    const auto& cur = engine_.path();
+    bool changed = (prev_paths.size() != cur.size());
+    if (!changed) {
+        for (keel::usize i = 0u; i < cur.size(); ++i) {
+            if (prev_paths[i] != cur[i]) {
+                changed = true;
+                break;
+            }
+        }
+    }
+    if (changed) {
+        pushSearchPath(0u, true, {}, channel);
+    }
 }
 
 IdeSession::IdeSession() : impl_(keel::make_unique<Impl>()) {}
@@ -205,10 +273,12 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
     }
     case IdeMsgType::ResetWorkspaceReq: {
         stopDebugIfActive();
+        const auto prev_paths = snapshotEngineSearchPath();
         keel::discard(engine_.evalSafe("clear all"));
         refreshResolverSnapshot();
         pushWorkspaceSnap(req.request_id, channel, true);
         pushFigureListIfChanged(channel);
+        pushSearchPathIfChanged(prev_paths.as_ref(), channel);
         return true;
     }
     case IdeMsgType::GetWorkspaceReq: {
@@ -375,6 +445,87 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
     case IdeMsgType::ResolveDefinitionReq: {
         refreshResolverSnapshot();
         handleResolveDefinition(copyResolverSnapshot(), req, channel);
+        return true;
+    }
+    case IdeMsgType::GetSearchPathReq: {
+        pushSearchPath(req.request_id, true, {}, channel, false);
+        return true;
+    }
+    case IdeMsgType::ModifySearchPathReq: {
+        auto dec = decode_modify_search_path_req(req.bytes());
+        if (dec.is_err()) {
+            sendError(req.request_id, keel::as<keel::i32>(dec.error().code), "Malformed ModifySearchPathReq", channel);
+            return true;
+        }
+        const ModifySearchPathRequest& mreq = dec.value();
+        try {
+            switch (mreq.op) {
+            case SearchPathOp::ReplaceAll: {
+                const auto existing = snapshotEngineSearchPath();
+                for (keel::usize i = 0u; i < existing.size(); ++i) {
+                    engine_.rmPath(existing[i].as_ref());
+                }
+                for (keel::usize i = 0u; i < mreq.paths.size(); ++i) {
+                    const keel::StringRef p = mreq.paths[i].as_ref();
+                    if (!p.empty() && keel::fs_is_dir(p)) {
+                        engine_.addPath(keel::path_normalize(p).as_ref());
+                    }
+                }
+                break;
+            }
+            case SearchPathOp::AddDir: {
+                for (keel::usize i = 0u; i < mreq.paths.size(); ++i) {
+                    const keel::StringRef p = mreq.paths[i].as_ref();
+                    if (!p.empty() && keel::fs_is_dir(p)) {
+                        engine_.addPath(keel::path_normalize(p).as_ref());
+                    }
+                }
+                break;
+            }
+            case SearchPathOp::AddWithSubfolders: {
+                invalidateMatlabGenpathCache();
+                keel::Array<keel::String> expanded;
+                for (keel::usize i = 0u; i < mreq.paths.size(); ++i) {
+                    collectMatlabGenpathDirs(mreq.paths[i].as_ref(), expanded);
+                }
+                for (keel::usize i = 0u; i < expanded.size(); ++i) {
+                    engine_.addPath(expanded[i].as_ref());
+                }
+                break;
+            }
+            case SearchPathOp::RemoveDir: {
+                const auto existing = snapshotEngineSearchPath();
+                for (keel::usize i = 0u; i < existing.size(); ++i) {
+                    for (keel::usize j = 0u; j < mreq.paths.size(); ++j) {
+                        if (isSameOrSubpathNormalized(existing[i].as_ref(), mreq.paths[j].as_ref()) &&
+                            isSameOrSubpathNormalized(mreq.paths[j].as_ref(), existing[i].as_ref())) {
+                            engine_.rmPath(existing[i].as_ref());
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+            case SearchPathOp::RemoveWithSubfolders: {
+                const auto existing = snapshotEngineSearchPath();
+                for (keel::usize i = 0u; i < existing.size(); ++i) {
+                    for (keel::usize j = 0u; j < mreq.paths.size(); ++j) {
+                        if (isSameOrSubpathNormalized(mreq.paths[j].as_ref(), existing[i].as_ref())) {
+                            engine_.rmPath(existing[i].as_ref());
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+            }
+            refreshResolverSnapshot();
+            pushSearchPath(req.request_id, true, {}, channel, /*broadcast_others=*/true);
+        } catch (const keel::Exception& e) {
+            pushSearchPath(req.request_id, false, e.what(), channel, false);
+        } catch (...) {
+            pushSearchPath(req.request_id, false, "Failed to update search path", channel, false);
+        }
         return true;
     }
     case IdeMsgType::DebugStartReq: {

@@ -135,6 +135,15 @@ struct IdeSession::Impl {
 
     void refreshResolverSnapshot();
     [[nodiscard]] SymbolResolverSnapshot copyResolverSnapshot() const;
+    [[nodiscard]] keel::Array<keel::String> snapshotEngineSearchPath() const;
+    void pushSearchPath(
+        keel::u32 req_id,
+        bool ok,
+        keel::StringRef err_msg,
+        keel::ipc::IpcChannel& channel,
+        bool broadcast_others = false
+    );
+    void pushSearchPathIfChanged(keel::ArrayRef<keel::String> prev_paths, keel::ipc::IpcChannel& channel);
 
     bool processFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel);
     keel::i32 runBlocking(keel::ipc::IpcChannel& channel);

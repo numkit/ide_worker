@@ -137,6 +137,9 @@ void IdeSession::Impl::handleDebugStart(const keel::ipc::Frame& req, keel::ipc::
         debugSession_.setBreakpoints(dreq.breakpoints.as_ref());
     }
 
+    const keel::String prev_cwd = engine_.cwd().clone();
+    const auto prev_paths = snapshotEngineSearchPath();
+
     engine_.clearCancel();
     evalRunning_.store(true, keel::MemoryOrder::Release);
     const ExecStatus st = debugSession_.start(dreq.code.as_ref());
@@ -150,6 +153,14 @@ void IdeSession::Impl::handleDebugStart(const keel::ipc::Frame& req, keel::ipc::
 
     refreshResolverSnapshot();
     finishDebugTransition(req.request_id, st, true, channel);
+    if (engine_.cwd() != prev_cwd) {
+        CwdResponse cwdr;
+        cwdr.ok = true;
+        cwdr.path = engine_.cwd().clone();
+        auto cf = encode_cwd_resp(0u, cwdr);
+        if (cf.is_ok()) keel::discard(channel.send(cf.value()));
+    }
+    pushSearchPathIfChanged(prev_paths.as_ref(), channel);
 }
 
 void IdeSession::Impl::handleDebugStep(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel) {
@@ -178,6 +189,9 @@ void IdeSession::Impl::handleDebugStep(const keel::ipc::Frame& req, keel::ipc::I
         return;
     }
 
+    const keel::String prev_cwd = engine_.cwd().clone();
+    const auto prev_paths = snapshotEngineSearchPath();
+
     engine_.clearCancel();
     evalRunning_.store(true, keel::MemoryOrder::Release);
     const ExecStatus st = debugSession_.resume(worker_detail::toEngineDebugAction(sreq.action));
@@ -186,6 +200,14 @@ void IdeSession::Impl::handleDebugStep(const keel::ipc::Frame& req, keel::ipc::I
 
     refreshResolverSnapshot();
     finishDebugTransition(req.request_id, st, true, channel);
+    if (engine_.cwd() != prev_cwd) {
+        CwdResponse cwdr;
+        cwdr.ok = true;
+        cwdr.path = engine_.cwd().clone();
+        auto cf = encode_cwd_resp(0u, cwdr);
+        if (cf.is_ok()) keel::discard(channel.send(cf.value()));
+    }
+    pushSearchPathIfChanged(prev_paths.as_ref(), channel);
 }
 
 void IdeSession::Impl::handleDebugSelectFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel) {
@@ -229,6 +251,8 @@ void IdeSession::Impl::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcCha
     }
 
     if (debugSession_.isActive() && !ereq.silent) {
+        const keel::String prev_cwd = engine_.cwd().clone();
+        const auto prev_paths = snapshotEngineSearchPath();
         const keel::String dbg_out = debugSession_.eval(ereq.code.as_ref());
         if (debugSession_.takeClearScreen()) {
             worker_detail::sendClearScreenEvent(req.request_id, channel);
@@ -250,12 +274,26 @@ void IdeSession::Impl::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcCha
         if (ereq.emit_workspace_snap) {
             finishDebugTransition(0u, ExecStatus::Paused, true, channel);
         }
+        try {
+            refreshResolverSnapshot();
+            if (engine_.cwd() != prev_cwd) {
+                CwdResponse cwdr;
+                cwdr.ok = true;
+                cwdr.path = engine_.cwd().clone();
+                auto cf = encode_cwd_resp(0u, cwdr);
+                if (cf.is_ok()) keel::discard(channel.send(cf.value()));
+            }
+            pushSearchPathIfChanged(prev_paths.as_ref(), channel);
+        } catch (...) {
+            // Never allow post-eval notification failure to skip EvalResp and wedge the IDE client.
+        }
         auto rf = encode_eval_resp(req.request_id, resp);
         if (rf.is_ok()) keel::discard(channel.send(rf.value()));
         return;
     }
 
     const keel::String prev_cwd = engine_.cwd().clone();
+    const auto prev_paths = snapshotEngineSearchPath();
 
     const bool has_origin = !ereq.script_dir.empty() || !ereq.script_file.empty();
     Engine::EvalResult r;
@@ -328,6 +366,7 @@ void IdeSession::Impl::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcCha
             auto cf = encode_cwd_resp(0u, cwdr);
             if (cf.is_ok()) keel::discard(channel.send(cf.value()));
         }
+        pushSearchPathIfChanged(prev_paths.as_ref(), channel);
     } catch (...) {
         // Never allow post-eval notification failure to skip EvalResp and wedge the IDE client.
     }
