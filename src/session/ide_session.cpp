@@ -9,6 +9,9 @@
 #include <keel/format.h>
 #include <keel/fs.h>
 #include <keel/math.h>
+#include <keel/process.h>
+#include <keel/sysinfo.h>
+#include <keel/time.h>
 #include <numkit/graphics/library.hpp>
 
 namespace numkit::ide {
@@ -16,6 +19,7 @@ namespace numkit::ide {
 IdeSession::Impl::Impl()
     : debugSession_(engine_)
     , lastSceneGen_(0u)
+    , availCores_(keel::max<keel::u32>(1u, keel::sys_available_cpu_count()))
 {
     GraphicsLibrary::install(engine_);
     lastSceneGen_ = currentSceneGeneration(engine_);
@@ -294,6 +298,232 @@ void IdeSession::Impl::pushFigureListIfChanged(keel::ipc::IpcChannel& channel) {
     }
 }
 
+keel::u64 IdeSession::Impl::queryProcessRamBytes() noexcept {
+    const keel::ProcessMemoryInfo mem = keel::process_memory_info();
+    return (mem.private_bytes > 0u) ? mem.private_bytes : mem.rss_bytes;
+}
+
+bool IdeSession::Impl::hasAnyTelemetrySubscriber() const noexcept {
+    if (!activeHub_) {
+        return singleClientTelemetrySubscribed_;
+    }
+    if (activeHub_->primary && activeHub_->primary->is_open() &&
+        activeHub_->primary_telemetry_subscribed.load(keel::MemoryOrder::Acquire)) {
+        return true;
+    }
+    keel::LockGuard<keel::Mutex> lock(activeHub_->clients_mutex);
+    for (keel::usize i = 0u; i < activeHub_->peers.size(); ++i) {
+        if (!activeHub_->peers[i]->done.load(keel::MemoryOrder::Acquire) &&
+            activeHub_->peers[i]->telemetry_subscribed.load(keel::MemoryOrder::Acquire)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void IdeSession::Impl::pushTelemetryToSubscribers(
+    const EngineTelemetryEvent& evt,
+    keel::ipc::IpcChannel* single_fallback
+) {
+    auto f = encode_engine_telemetry_evt(evt);
+    if (!f.is_ok()) {
+        return;
+    }
+    if (!activeHub_) {
+        if (single_fallback && singleClientTelemetrySubscribed_ && single_fallback->is_open()) {
+            keel::discard(single_fallback->send(f.value()));
+        }
+        return;
+    }
+    if (activeHub_->primary && activeHub_->primary->is_open() &&
+        activeHub_->primary_telemetry_subscribed.load(keel::MemoryOrder::Acquire)) {
+        keel::discard(activeHub_->primary->send(f.value()));
+    }
+    keel::Array<keel::Arc<ClientPeer>> targets;
+    {
+        keel::LockGuard<keel::Mutex> lock(activeHub_->clients_mutex);
+        targets.reserve(activeHub_->peers.size());
+        for (keel::usize i = 0u; i < activeHub_->peers.size(); ++i) {
+            if (!activeHub_->peers[i]->done.load(keel::MemoryOrder::Acquire) &&
+                activeHub_->peers[i]->telemetry_subscribed.load(keel::MemoryOrder::Acquire)) {
+                targets.push_back(activeHub_->peers[i]);
+            }
+        }
+    }
+    for (keel::usize i = 0u; i < targets.size(); ++i) {
+        if (targets[i]->channel.is_open()) {
+            keel::discard(targets[i]->channel.send(f.value()));
+        }
+    }
+}
+
+void IdeSession::Impl::beginEvalTelemetryWindow() noexcept {
+    evalRunning_.store(true, keel::MemoryOrder::Release);
+    pendingTelemetryIdleSettle_ = false;
+    if (!activeHub_) {
+        return;
+    }
+    const bool any_sub = hasAnyTelemetrySubscriber();
+    bool wake = false;
+    {
+        keel::LockGuard<keel::Mutex> lock(activeHub_->telemetry_mutex);
+        activeHub_->telemetry_eval_in_progress = true;
+        activeHub_->telemetry_last_cpu_percent = 0.0f;
+        activeHub_->telemetry_emitted_nonzero = false;
+        if (any_sub && !activeHub_->telemetry_stopping) {
+            activeHub_->telemetry_window_wall_ns = keel::monotonic_ns();
+            activeHub_->telemetry_window_cpu_ns = keel::process_cpu_time_ns();
+            activeHub_->telemetry_active = true;
+            wake = true;
+        }
+    }
+    if (wake) {
+        activeHub_->telemetry_cv.notify_one();
+    }
+}
+
+void IdeSession::Impl::cancelEvalTelemetryWindowOnUnwind() noexcept {
+    evalRunning_.store(false, keel::MemoryOrder::Release);
+    if (!activeHub_) {
+        return;
+    }
+    bool wake = false;
+    {
+        keel::LockGuard<keel::Mutex> lock(activeHub_->telemetry_mutex);
+        activeHub_->telemetry_eval_in_progress = false;
+        activeHub_->telemetry_emitted_nonzero = false;
+        activeHub_->telemetry_last_cpu_percent = 0.0f;
+        if (activeHub_->telemetry_active) {
+            activeHub_->telemetry_active = false;
+            wake = true;
+        }
+    }
+    if (wake) {
+        activeHub_->telemetry_cv.notify_one();
+    }
+}
+
+void IdeSession::Impl::endEvalTelemetryWindow(keel::ipc::IpcChannel& channel) {
+    if (!activeHub_) {
+        if (singleClientTelemetrySubscribed_) {
+            EngineTelemetryEvent evt;
+            evt.cpu_percent = 0.0f;
+            evt.ram_bytes = queryProcessRamBytes();
+            pushTelemetryToSubscribers(evt, &channel);
+        }
+        return;
+    }
+
+    bool was_active = false;
+    bool emitted_nonzero = false;
+    keel::f32 last_cpu_pct = 0.0f;
+    keel::u64 prev_wall = 0u;
+    keel::u64 prev_cpu = 0u;
+    {
+        keel::LockGuard<keel::Mutex> lock(activeHub_->telemetry_mutex);
+        was_active = activeHub_->telemetry_active;
+        emitted_nonzero = activeHub_->telemetry_emitted_nonzero;
+        last_cpu_pct = activeHub_->telemetry_last_cpu_percent;
+        prev_wall = activeHub_->telemetry_window_wall_ns;
+        prev_cpu = activeHub_->telemetry_window_cpu_ns;
+        activeHub_->telemetry_eval_in_progress = false;
+        activeHub_->telemetry_active = false;
+        activeHub_->telemetry_emitted_nonzero = false;
+        activeHub_->telemetry_last_cpu_percent = 0.0f;
+    }
+    activeHub_->telemetry_cv.notify_one();
+
+    if (!was_active) {
+        return;
+    }
+
+    // Protect against Windows GetProcessTimes ~15.625 ms quantum noise on short tails (< 60 ms).
+    constexpr keel::u64 kMinCpuSampleWindowNs = 60ULL * 1000000ULL;
+    const keel::u64 now_wall = keel::monotonic_ns();
+    const keel::u64 now_cpu = keel::process_cpu_time_ns();
+    keel::f32 cpu_pct = last_cpu_pct;
+    if (now_wall > prev_wall && (now_wall - prev_wall) >= kMinCpuSampleWindowNs && now_cpu >= prev_cpu && availCores_ > 0u) {
+        const keel::f64 delta_wall = keel::as<keel::f64>(now_wall - prev_wall);
+        const keel::f64 delta_cpu = keel::as<keel::f64>(now_cpu - prev_cpu);
+        cpu_pct = keel::clamp(
+            keel::as<keel::f32>((delta_cpu / (delta_wall * keel::as<keel::f64>(availCores_))) * 100.0),
+            0.0f,
+            100.0f
+        );
+    }
+
+    EngineTelemetryEvent evt;
+    evt.cpu_percent = cpu_pct;
+    evt.ram_bytes = queryProcessRamBytes();
+    pushTelemetryToSubscribers(evt, nullptr);
+
+    if (emitted_nonzero || cpu_pct > 0.0f) {
+        pendingTelemetryIdleSettle_ = true;
+    }
+}
+
+void IdeSession::Impl::handleSetTelemetry(
+    const keel::ipc::Frame& req,
+    keel::ipc::IpcChannel& channel,
+    ClientPeer* peer
+) {
+    auto dec = decode_set_telemetry_req(req.bytes());
+    if (dec.is_err()) {
+        sendError(req.request_id, keel::as<keel::i32>(dec.error().code), "Malformed SetTelemetryReq", channel);
+        return;
+    }
+    const bool enabled = dec.value();
+    if (activeHub_) {
+        if (peer != nullptr) {
+            peer->telemetry_subscribed.store(enabled, keel::MemoryOrder::Release);
+        } else if (&channel == activeHub_->primary) {
+            activeHub_->primary_telemetry_subscribed.store(enabled, keel::MemoryOrder::Release);
+        } else {
+            keel::LockGuard<keel::Mutex> lock(activeHub_->clients_mutex);
+            for (keel::usize i = 0u; i < activeHub_->peers.size(); ++i) {
+                if (&activeHub_->peers[i]->channel == &channel) {
+                    activeHub_->peers[i]->telemetry_subscribed.store(enabled, keel::MemoryOrder::Release);
+                    break;
+                }
+            }
+        }
+    } else {
+        singleClientTelemetrySubscribed_ = enabled;
+    }
+
+    if (enabled) {
+        keel::f32 init_cpu = 0.0f;
+        bool wake_sampler = false;
+        if (activeHub_) {
+            {
+                keel::LockGuard<keel::Mutex> lock(activeHub_->telemetry_mutex);
+                if (activeHub_->telemetry_active) {
+                    init_cpu = activeHub_->telemetry_last_cpu_percent;
+                } else if (activeHub_->telemetry_eval_in_progress && !activeHub_->telemetry_stopping) {
+                    activeHub_->telemetry_window_wall_ns = keel::monotonic_ns();
+                    activeHub_->telemetry_window_cpu_ns = keel::process_cpu_time_ns();
+                    activeHub_->telemetry_emitted_nonzero = false;
+                    activeHub_->telemetry_last_cpu_percent = 0.0f;
+                    activeHub_->telemetry_active = true;
+                    wake_sampler = true;
+                }
+            }
+            if (wake_sampler) {
+                activeHub_->telemetry_cv.notify_one();
+            }
+        }
+        if (channel.is_open()) {
+            EngineTelemetryEvent evt;
+            evt.cpu_percent = init_cpu;
+            evt.ram_bytes = queryProcessRamBytes();
+            auto f = encode_engine_telemetry_evt(evt);
+            if (f.is_ok()) {
+                keel::discard(channel.send(f.value()));
+            }
+        }
+    }
+}
+
 
 bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel) {
     const IdeMsgType mt = static_cast<IdeMsgType>(req.msg_type);
@@ -324,6 +554,13 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
         pushWorkspaceSnap(req.request_id, channel, true);
         pushFigureListIfChanged(channel);
         pushSearchPathIfChanged(prev_paths.as_ref(), channel);
+        if (hasAnyTelemetrySubscriber()) {
+            pendingTelemetryIdleSettle_ = false;
+            EngineTelemetryEvent evt;
+            evt.cpu_percent = 0.0f;
+            evt.ram_bytes = queryProcessRamBytes();
+            pushTelemetryToSubscribers(evt, &channel);
+        }
         return true;
     }
     case IdeMsgType::GetWorkspaceReq: {
@@ -441,6 +678,13 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
 
         if (resp.ok) {
             pushWorkspaceSnap(0u, channel);
+            if (hasAnyTelemetrySubscriber()) {
+                pendingTelemetryIdleSettle_ = false;
+                EngineTelemetryEvent evt;
+                evt.cpu_percent = 0.0f;
+                evt.ram_bytes = queryProcessRamBytes();
+                pushTelemetryToSubscribers(evt, &channel);
+            }
         }
         auto f = encode_mutate_var_resp(req.request_id, resp);
         if (f.is_ok()) {
@@ -578,6 +822,10 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
     }
     case IdeMsgType::DebugSelectFrameReq: {
         handleDebugSelectFrame(req, channel);
+        return true;
+    }
+    case IdeMsgType::SetTelemetryReq: {
+        handleSetTelemetry(req, channel, nullptr);
         return true;
     }
     case IdeMsgType::OpenClientEndpointReq: {

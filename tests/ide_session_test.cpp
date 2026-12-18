@@ -24,6 +24,7 @@ struct CollectedMessages {
     keel::Optional<FigureListResponse> figure_list;
     keel::Optional<SearchPathResponse> search_path;
     keel::Optional<CwdResponse> cwd;
+    keel::Array<EngineTelemetryEvent> telemetries;
 };
 
 CollectedMessages waitForResponse(
@@ -84,6 +85,13 @@ CollectedMessages waitForResponse(
             EXPECT_TRUE(cr.is_ok());
             if (!cr.is_ok()) return out;
             out.cwd = keel::move(cr.value());
+            continue;
+        }
+        if (mt == IdeMsgType::EngineTelemetryEvt && frame.request_id == 0u) {
+            auto tel = decode_engine_telemetry_evt(frame.bytes());
+            EXPECT_TRUE(tel.is_ok());
+            if (!tel.is_ok()) return out;
+            out.telemetries.push_back(tel.value());
             continue;
         }
         if (frame.request_id == expected_req_id) {
@@ -2352,4 +2360,168 @@ TEST(IdeSessionTest, ResolveSymbolDefinitionAndNonBlockingLookup)
     (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
     thr.value().join();
     keel::discard(keel::fs_remove_all(root.as_ref()));
+}
+
+TEST(IdeSessionTest, OptInEngineTelemetryLiveCpuRamAndIdleSettle)
+{
+    keel::ipc::ChannelOptions opts{};
+    opts.magic = kIdeMagic;
+    auto pair = keel::ipc::IpcChannel::create_pair(opts);
+    ASSERT_TRUE(pair.is_ok());
+
+    keel::ipc::IpcChannel client = keel::move(pair.value().first);
+    keel::ipc::IpcChannel server = keel::move(pair.value().second);
+
+    IdeSession session;
+    auto thr = keel::Thread::spawn([&]() {
+        (void)session.runBlocking(server);
+    }, "ide-test-telemetry");
+    ASSERT_TRUE(thr.is_ok());
+
+    keel::u32 req_id = 1u;
+
+    // 1. Unsubscribed client receives ZERO telemetry frames during eval
+    {
+        EvalRequest ereq;
+        ereq.code = keel::String::from("t_unsub = svd(magic(40));");
+        ASSERT_TRUE(client.send(encode_eval_req(req_id, ereq).value()).is_ok());
+        CollectedMessages msg = waitForResponse(client, req_id++, IdeMsgType::EvalResp);
+        EXPECT_TRUE(msg.telemetries.empty());
+    }
+
+    // 2. Subscribing sends an immediate initial telemetry event with live RAM and 0.0% CPU
+    {
+        ASSERT_TRUE(client.send(encode_set_telemetry_req(req_id++, true).value()).is_ok());
+        auto rx = client.recv_timeout(2000ULL);
+        ASSERT_TRUE(rx.is_ok());
+        ASSERT_EQ(static_cast<IdeMsgType>(rx.value().msg_type), IdeMsgType::EngineTelemetryEvt);
+        auto init_evt = decode_engine_telemetry_evt(rx.value().bytes());
+        ASSERT_TRUE(init_evt.is_ok());
+        EXPECT_EQ(init_evt.value().cpu_percent, 0.0f);
+        EXPECT_GT(init_evt.value().ram_bytes, 0ULL);
+        EXPECT_FALSE(init_evt.value().has_gpu);
+        EXPECT_EQ(init_evt.value().gpu_percent, 0.0f);
+    }
+
+    // 3. Running ~450 ms CPU-heavy eval emits live nonzero CPU telemetry, then settles to 0.0%
+    {
+        EvalRequest heavy;
+        heavy.code = keel::String::from(
+            "tic_t = tic; while toc(tic_t) < 0.45; [~, ~, ~] = svd(magic(90)); end"
+        );
+        ASSERT_TRUE(client.send(encode_eval_req(req_id, heavy).value()).is_ok());
+        CollectedMessages msg = waitForResponse(client, req_id++, IdeMsgType::EvalResp, 10000ULL);
+        auto er = decode_eval_resp(msg.reply.bytes());
+        ASSERT_TRUE(er.is_ok());
+        EXPECT_TRUE(er.value().ok) << er.value().error_msg.c_str();
+
+        bool saw_nonzero_cpu = false;
+        for (keel::usize i = 0u; i < msg.telemetries.size(); ++i) {
+            EXPECT_GT(msg.telemetries[i].ram_bytes, 0ULL);
+            EXPECT_FALSE(msg.telemetries[i].has_gpu);
+            if (msg.telemetries[i].cpu_percent > 0.0f) {
+                saw_nonzero_cpu = true;
+            }
+        }
+        EXPECT_TRUE(saw_nonzero_cpu);
+
+        // Wait for the 300 ms idle-settle telemetry event with cpu_percent == 0.0f
+        bool saw_settled_zero = false;
+        const keel::u64 deadline_ns = keel::monotonic_ns() + 2500ULL * 1000000ULL;
+        while (keel::monotonic_ns() < deadline_ns) {
+            const keel::u64 rem_ms = keel::max<keel::u64>(
+                1ULL,
+                (deadline_ns - keel::monotonic_ns()) / 1000000ULL
+            );
+            auto rx = client.recv_timeout(rem_ms);
+            if (!rx.is_ok()) {
+                break;
+            }
+            if (static_cast<IdeMsgType>(rx.value().msg_type) == IdeMsgType::EngineTelemetryEvt) {
+                auto evt = decode_engine_telemetry_evt(rx.value().bytes());
+                ASSERT_TRUE(evt.is_ok());
+                if (evt.value().cpu_percent == 0.0f && evt.value().ram_bytes > 0ULL) {
+                    saw_settled_zero = true;
+                    break;
+                }
+            }
+        }
+        EXPECT_TRUE(saw_settled_zero);
+    }
+
+    // 4. Unsubscribing stops further telemetry events
+    {
+        ASSERT_TRUE(client.send(encode_set_telemetry_req(req_id++, false).value()).is_ok());
+        EvalRequest ereq;
+        ereq.code = keel::String::from("t_after_unsub = 1 + 1;");
+        ASSERT_TRUE(client.send(encode_eval_req(req_id, ereq).value()).is_ok());
+        CollectedMessages msg = waitForResponse(client, req_id++, IdeMsgType::EvalResp);
+        EXPECT_TRUE(msg.telemetries.empty());
+    }
+
+    // 5. Mid-eval non-blocking SetTelemetryReq(true) arrives & emits telemetry BEFORE EvalResp completes
+    {
+        EvalRequest mid_heavy;
+        mid_heavy.code = keel::String::from(
+            "tic_mid = tic; while toc(tic_mid) < 0.45; [~, ~, ~] = svd(magic(90)); end"
+        );
+        const keel::u32 mid_eval_id = req_id++;
+        ASSERT_TRUE(client.send(encode_eval_req(mid_eval_id, mid_heavy).value()).is_ok());
+        keel::sleep_ms(40ULL);
+        ASSERT_TRUE(client.send(encode_set_telemetry_req(req_id++, true).value()).is_ok());
+        CollectedMessages msg = waitForResponse(client, mid_eval_id, IdeMsgType::EvalResp, 10000ULL);
+        auto er = decode_eval_resp(msg.reply.bytes());
+        ASSERT_TRUE(er.is_ok());
+        EXPECT_TRUE(er.value().ok) << er.value().error_msg.c_str();
+        EXPECT_FALSE(msg.telemetries.empty());
+        bool saw_ram = false;
+        for (keel::usize i = 0u; i < msg.telemetries.size(); ++i) {
+            if (msg.telemetries[i].ram_bytes > 0ULL) {
+                saw_ram = true;
+            }
+        }
+        EXPECT_TRUE(saw_ram);
+    }
+
+    // 6. Paused debug eval emits telemetry with live RAM, and DebugStep(Stop) refreshes telemetry cleanly
+    {
+        DebugStartRequest dreq;
+        dreq.code = keel::String::from("dbg_a = 1;\ndbg_b = dbg_a + 2;\n");
+        dreq.step_first_line = true;
+        ASSERT_TRUE(client.send(encode_debug_start_req(req_id, dreq).value()).is_ok());
+        auto dbg_msg = waitForResponse(client, req_id++, IdeMsgType::DebugStateResp);
+        auto ds = decode_debug_state_resp(dbg_msg.reply.bytes());
+        ASSERT_TRUE(ds.is_ok());
+        ASSERT_TRUE(ds.value().paused);
+
+        EvalRequest dbg_eval;
+        dbg_eval.code = keel::String::from("dbg_big = ones(1200, 1200);");
+        dbg_eval.silent = false;
+        dbg_eval.emit_workspace_snap = false;
+        ASSERT_TRUE(client.send(encode_eval_req(req_id, dbg_eval).value()).is_ok());
+        CollectedMessages eval_msg = waitForResponse(client, req_id++, IdeMsgType::EvalResp, 10000ULL);
+        auto er = decode_eval_resp(eval_msg.reply.bytes());
+        ASSERT_TRUE(er.is_ok());
+        EXPECT_TRUE(er.value().ok) << er.value().error_msg.c_str();
+        EXPECT_FALSE(eval_msg.telemetries.empty());
+        bool saw_dbg_ram = false;
+        for (keel::usize i = 0u; i < eval_msg.telemetries.size(); ++i) {
+            if (eval_msg.telemetries[i].ram_bytes > 0ULL) {
+                saw_dbg_ram = true;
+            }
+        }
+        EXPECT_TRUE(saw_dbg_ram);
+
+        DebugStepRequest stop_req;
+        stop_req.action = WireDebugAction::Stop;
+        ASSERT_TRUE(client.send(encode_debug_step_req(req_id, stop_req).value()).is_ok());
+        auto stop_msg = waitForResponse(client, req_id++, IdeMsgType::DebugStateResp);
+        auto stop_ds = decode_debug_state_resp(stop_msg.reply.bytes());
+        ASSERT_TRUE(stop_ds.is_ok());
+        EXPECT_FALSE(stop_ds.value().paused);
+    }
+
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::ShutdownReq), req_id).is_ok());
+    (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
+    thr.value().join();
 }

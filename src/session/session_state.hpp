@@ -68,6 +68,7 @@ struct ClientPeer {
     keel::Thread rx_thread{};
     bool thread_started = false;
     keel::Atomic<bool> done{false};
+    keel::Atomic<bool> telemetry_subscribed{false};
 };
 
 struct MultiClientHub {
@@ -91,6 +92,19 @@ struct MultiClientHub {
     keel::String endpoint{};
     keel::Thread accept_thread{};
     bool accept_started = false;
+
+    keel::Atomic<bool> primary_telemetry_subscribed{false};
+    keel::Mutex telemetry_mutex{};
+    keel::CondVar telemetry_cv{};
+    bool telemetry_active = false;
+    bool telemetry_eval_in_progress = false;
+    bool telemetry_stopping = false;
+    bool telemetry_emitted_nonzero = false;
+    keel::f32 telemetry_last_cpu_percent = 0.0f;
+    keel::u64 telemetry_window_wall_ns = 0u;
+    keel::u64 telemetry_window_cpu_ns = 0u;
+    keel::Thread telemetry_thread{};
+    bool telemetry_thread_started = false;
 
     void reapDonePeers() {
         keel::Array<keel::Arc<ClientPeer>> dead;
@@ -126,6 +140,9 @@ struct IdeSession::Impl {
     keel::u64 lastSceneGen_ = 0u;
     VarStatsScope workspaceStatsScope_ = VarStatsScope::Full;
     keel::Atomic<bool> evalRunning_{false};
+    keel::u32 availCores_ = 1u;
+    bool singleClientTelemetrySubscribed_ = false;
+    bool pendingTelemetryIdleSettle_ = false;
     MultiClientHub* activeHub_ = nullptr;
     mutable keel::Mutex resolverSnapMutex_{};
     SymbolResolverSnapshot resolverSnap_{};
@@ -181,6 +198,21 @@ struct IdeSession::Impl {
         bool broadcast_others = false
     );
     void pushFigureListIfChanged(keel::ipc::IpcChannel& channel);
+
+    [[nodiscard]] static keel::u64 queryProcessRamBytes() noexcept;
+    [[nodiscard]] bool hasAnyTelemetrySubscriber() const noexcept;
+    void pushTelemetryToSubscribers(
+        const EngineTelemetryEvent& evt,
+        keel::ipc::IpcChannel* single_fallback = nullptr
+    );
+    void beginEvalTelemetryWindow() noexcept;
+    void endEvalTelemetryWindow(keel::ipc::IpcChannel& channel);
+    void cancelEvalTelemetryWindowOnUnwind() noexcept;
+    void handleSetTelemetry(
+        const keel::ipc::Frame& req,
+        keel::ipc::IpcChannel& channel,
+        ClientPeer* peer = nullptr
+    );
 };
 
 } // namespace numkit::ide

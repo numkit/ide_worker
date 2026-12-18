@@ -8,6 +8,8 @@
 #include <keel/exception.h>
 #include <keel/format.h>
 #include <keel/math.h>
+#include <keel/process.h>
+#include <keel/time.h>
 #include <numkit/graphics/library.hpp>
 
 namespace numkit::ide {
@@ -75,6 +77,10 @@ void IdeSession::Impl::handleOpenClientEndpoint(const keel::ipc::Frame& req, kee
                         }
                         if (mt == IdeMsgType::ResolveDefinitionReq) {
                             handleResolveDefinition(this->copyResolverSnapshot(), frame, peer_ref->channel);
+                            continue;
+                        }
+                        if (mt == IdeMsgType::SetTelemetryReq) {
+                            handleSetTelemetry(frame, peer_ref->channel, peer_ref.get());
                             continue;
                         }
                         keel::LockGuard<keel::Mutex> lock(hub->queue_mutex);
@@ -169,6 +175,10 @@ keel::i32 IdeSession::Impl::runBlocking(keel::ipc::IpcChannel& channel) {
                 handleResolveDefinition(this->copyResolverSnapshot(), frame, channel);
                 continue;
             }
+            if (mt == IdeMsgType::SetTelemetryReq) {
+                handleSetTelemetry(frame, channel, nullptr);
+                continue;
+            }
 
             keel::LockGuard<keel::Mutex> lock(hub.queue_mutex);
             hub.queue.push_back(MultiClientHub::QueuedRequest{keel::move(frame), {}, false});
@@ -176,8 +186,72 @@ keel::i32 IdeSession::Impl::runBlocking(keel::ipc::IpcChannel& channel) {
         }
     }, "numkit-ide-rx");
 
-    // RAII guard declared AFTER `reader_res` so destruction ALWAYS closes IPC channels before
-    // `reader_res` (`keel::Thread::~Thread()`) attempts `join()`, making unwind deadlocks impossible.
+    auto telemetry_res = keel::Thread::spawn([this, &hub]() {
+        for (;;) {
+            keel::u64 prev_wall = 0u;
+            keel::u64 prev_cpu = 0u;
+            {
+                keel::UniqueLock<keel::Mutex> lock(hub.telemetry_mutex);
+                hub.telemetry_cv.wait(lock, [&]() {
+                    return hub.telemetry_stopping || hub.telemetry_active;
+                });
+                if (hub.telemetry_stopping) {
+                    break;
+                }
+                const bool still_active = hub.telemetry_cv.wait_for_ms(lock, 250ULL, [&]() {
+                    return hub.telemetry_stopping || !hub.telemetry_active;
+                });
+                if (hub.telemetry_stopping) {
+                    break;
+                }
+                if (still_active || !hub.telemetry_active) {
+                    continue;
+                }
+                prev_wall = hub.telemetry_window_wall_ns;
+                prev_cpu = hub.telemetry_window_cpu_ns;
+            }
+
+            const keel::u64 now_wall = keel::monotonic_ns();
+            const keel::u64 now_cpu = keel::process_cpu_time_ns();
+            keel::f32 cpu_pct = 0.0f;
+            if (now_wall > prev_wall && now_cpu >= prev_cpu && availCores_ > 0u) {
+                const keel::f64 delta_wall = keel::as<keel::f64>(now_wall - prev_wall);
+                const keel::f64 delta_cpu = keel::as<keel::f64>(now_cpu - prev_cpu);
+                cpu_pct = keel::clamp(
+                    keel::as<keel::f32>((delta_cpu / (delta_wall * keel::as<keel::f64>(availCores_))) * 100.0),
+                    0.0f,
+                    100.0f
+                );
+            }
+
+            bool emit = false;
+            {
+                keel::LockGuard<keel::Mutex> lock(hub.telemetry_mutex);
+                if (!hub.telemetry_stopping && hub.telemetry_active) {
+                    hub.telemetry_window_wall_ns = now_wall;
+                    hub.telemetry_window_cpu_ns = now_cpu;
+                    hub.telemetry_last_cpu_percent = cpu_pct;
+                    if (cpu_pct > 0.0f) {
+                        hub.telemetry_emitted_nonzero = true;
+                    }
+                    emit = true;
+                }
+            }
+            if (emit) {
+                EngineTelemetryEvent evt;
+                evt.cpu_percent = cpu_pct;
+                evt.ram_bytes = queryProcessRamBytes();
+                pushTelemetryToSubscribers(evt, nullptr);
+            }
+        }
+    }, "numkit-ide-telemetry");
+    if (telemetry_res.is_ok()) {
+        hub.telemetry_thread = keel::move(telemetry_res.value());
+        hub.telemetry_thread_started = true;
+    }
+
+    // RAII guard declared AFTER `reader_res` and `telemetry_thread` so destruction ALWAYS stops
+    // telemetry and closes IPC channels before thread joins, making unwind deadlocks impossible.
     struct SessionShutdownGuard {
         IdeSession::Impl* self;
         MultiClientHub* hub;
@@ -185,6 +259,16 @@ keel::i32 IdeSession::Impl::runBlocking(keel::ipc::IpcChannel& channel) {
         keel::Result<keel::Thread>* reader_res;
 
         ~SessionShutdownGuard() noexcept {
+            {
+                keel::LockGuard<keel::Mutex> lock(hub->telemetry_mutex);
+                hub->telemetry_active = false;
+                hub->telemetry_stopping = true;
+                hub->telemetry_cv.notify_all();
+            }
+            if (hub->telemetry_thread_started) {
+                hub->telemetry_thread.join();
+                hub->telemetry_thread_started = false;
+            }
             {
                 keel::LockGuard<keel::Mutex> lock(hub->queue_mutex);
                 hub->stopping = true;
@@ -223,6 +307,22 @@ keel::i32 IdeSession::Impl::runBlocking(keel::ipc::IpcChannel& channel) {
         MultiClientHub::QueuedRequest item;
         {
             keel::UniqueLock<keel::Mutex> lock(hub.queue_mutex);
+            if (hub.queue.empty() && !hub.stopping && pendingTelemetryIdleSettle_) {
+                const bool woke = hub.queue_cv.wait_for_ms(lock, 300ULL, [&]() {
+                    return hub.stopping || !hub.queue.empty();
+                });
+                if (!woke && !hub.stopping && hub.queue.empty()) {
+                    pendingTelemetryIdleSettle_ = false;
+                    lock.unlock();
+                    if (hasAnyTelemetrySubscriber()) {
+                        EngineTelemetryEvent settle;
+                        settle.cpu_percent = 0.0f;
+                        settle.ram_bytes = queryProcessRamBytes();
+                        pushTelemetryToSubscribers(settle, nullptr);
+                    }
+                    continue;
+                }
+            }
             hub.queue_cv.wait(lock, [&]() { return hub.stopping || !hub.queue.empty(); });
             if (hub.queue.empty() && hub.stopping) {
                 break;
@@ -247,6 +347,7 @@ keel::i32 IdeSession::Impl::runBlocking(keel::ipc::IpcChannel& channel) {
                 }
             }
         } catch (const keel::Exception& e) {
+            cancelEvalTelemetryWindowOnUnwind();
             if (msg_type == IdeMsgType::EvalReq) {
                 EvalResponse err_resp;
                 err_resp.ok = false;
@@ -262,6 +363,7 @@ keel::i32 IdeSession::Impl::runBlocking(keel::ipc::IpcChannel& channel) {
                 );
             }
         } catch (...) {
+            cancelEvalTelemetryWindowOnUnwind();
             if (msg_type == IdeMsgType::EvalReq) {
                 EvalResponse err_resp;
                 err_resp.ok = false;
