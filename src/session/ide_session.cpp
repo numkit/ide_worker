@@ -104,6 +104,51 @@ void IdeSession::Impl::pushSearchPathIfChanged(
     }
 }
 
+void IdeSession::Impl::pushCwd(
+    keel::u32 req_id,
+    bool ok,
+    keel::StringRef err_msg,
+    keel::ipc::IpcChannel& channel,
+    bool broadcast_others
+) {
+    CwdResponse resp;
+    resp.ok = ok;
+    resp.path = engine_.cwd().clone();
+    resp.error_msg = keel::String::from(err_msg);
+
+    if (req_id == 0u) {
+        auto f = encode_cwd_resp(0u, resp);
+        if (f.is_ok()) {
+            if (activeHub_) {
+                broadcastFrame(f.value(), nullptr);
+            } else {
+                keel::discard(channel.send(f.value()));
+            }
+        }
+        return;
+    }
+
+    auto f = encode_cwd_resp(req_id, resp);
+    if (f.is_ok()) {
+        keel::discard(channel.send(f.value()));
+    }
+    if (broadcast_others && ok && activeHub_) {
+        auto bf = encode_cwd_resp(0u, resp);
+        if (bf.is_ok()) {
+            broadcastFrame(bf.value(), &channel);
+        }
+    }
+}
+
+void IdeSession::Impl::pushCwdIfChanged(
+    keel::StringRef prev_cwd,
+    keel::ipc::IpcChannel& channel
+) {
+    if (engine_.cwd().as_ref() != prev_cwd) {
+        pushCwd(0u, true, {}, channel);
+    }
+}
+
 IdeSession::IdeSession() : impl_(keel::make_unique<Impl>()) {}
 IdeSession::~IdeSession() = default;
 
@@ -404,11 +449,7 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
         return true;
     }
     case IdeMsgType::GetCwdReq: {
-        CwdResponse resp;
-        resp.ok = true;
-        resp.path = engine_.cwd().clone();
-        auto f = encode_cwd_resp(req.request_id, resp);
-        if (f.is_ok()) keel::discard(channel.send(f.value()));
+        pushCwd(req.request_id, true, {}, channel, /*broadcast_others=*/false);
         return true;
     }
     case IdeMsgType::SetCwdReq: {
@@ -417,21 +458,20 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
             sendError(req.request_id, keel::as<keel::i32>(dec.error().code), "Malformed SetCwdReq", channel);
             return true;
         }
-        CwdResponse resp;
+        bool ok = false;
+        keel::String err_msg;
         try {
             engine_.setCwd(dec.value().path.as_ref());
-            resp.ok = true;
-            resp.path = engine_.cwd().clone();
+            ok = true;
             refreshResolverSnapshot();
         } catch (const keel::Exception& e) {
-            resp.ok = false;
-            resp.error_msg = keel::String::from(e.what());
+            ok = false;
+            err_msg = keel::String::from(e.what());
         } catch (...) {
-            resp.ok = false;
-            resp.error_msg = keel::String::from("Failed to set working directory");
+            ok = false;
+            err_msg = keel::String::from("Failed to set working directory");
         }
-        auto f = encode_cwd_resp(req.request_id, resp);
-        if (f.is_ok()) keel::discard(channel.send(f.value()));
+        pushCwd(req.request_id, ok, err_msg.as_ref(), channel, /*broadcast_others=*/ok);
         return true;
     }
     case IdeMsgType::CompleteReq: {

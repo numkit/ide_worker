@@ -23,6 +23,7 @@ struct CollectedMessages {
     keel::Optional<WorkspaceSnapResponse> workspace;
     keel::Optional<FigureListResponse> figure_list;
     keel::Optional<SearchPathResponse> search_path;
+    keel::Optional<CwdResponse> cwd;
 };
 
 CollectedMessages waitForResponse(
@@ -76,6 +77,13 @@ CollectedMessages waitForResponse(
             EXPECT_TRUE(sp.is_ok());
             if (!sp.is_ok()) return out;
             out.search_path = keel::move(sp.value());
+            continue;
+        }
+        if (mt == IdeMsgType::CwdResp && frame.request_id == 0u) {
+            auto cr = decode_cwd_resp(frame.bytes());
+            EXPECT_TRUE(cr.is_ok());
+            if (!cr.is_ok()) return out;
+            out.cwd = keel::move(cr.value());
             continue;
         }
         if (frame.request_id == expected_req_id) {
@@ -772,6 +780,79 @@ TEST(IdeSessionTest, MultiClientEndpointAndBroadcast)
         const auto* va_2 = findVar(ws2.value(), "A");
         ASSERT_NE(va_2, nullptr);
         EXPECT_DOUBLE_EQ(va_2->stats.max_val, 999.0);
+    }
+
+    // 4b. SetCwdReq from Inspector #1 & `cd ..` EvalReq from Primary broadcast CwdResp(0u) to ALL clients
+    {
+        auto tmp_res = keel::fs_create_temp_dir("nk_iw_cwd_bcast_");
+        ASSERT_TRUE(tmp_res.is_ok());
+        const keel::String parent_dir = keel::path_normalize(tmp_res.value());
+        const keel::String child_dir = keel::path_normalize(keel::path_join(parent_dir.as_ref(), "sub"));
+        ASSERT_TRUE(keel::fs_create_dirs(child_dir.as_ref()).is_ok());
+
+        // Capture original cwd
+        ASSERT_TRUE(primary.send(keel::to_underlying(IdeMsgType::GetCwdReq), p_req).is_ok());
+        auto orig_cwd_msg = waitForResponse(primary, p_req++, IdeMsgType::CwdResp);
+        const keel::String orig_cwd = decode_cwd_resp(orig_cwd_msg.reply.bytes()).value().path.clone();
+
+        auto waitForCwdBroadcast = [&](keel::ipc::IpcChannel& ch) -> keel::Optional<CwdResponse> {
+            const keel::u64 deadline_ns = keel::monotonic_ns() + 5000ULL * 1000000ULL;
+            for (;;) {
+                const keel::u64 now = keel::monotonic_ns();
+                if (now >= deadline_ns) return keel::kNullOpt;
+                const keel::u64 rem_ms = keel::max<keel::u64>(1ULL, (deadline_ns - now) / 1000000ULL);
+                auto rx = ch.recv_timeout(rem_ms);
+                if (!rx.is_ok()) return keel::kNullOpt;
+                if (static_cast<IdeMsgType>(rx.value().msg_type) == IdeMsgType::CwdResp && rx.value().request_id == 0u) {
+                    auto cr = decode_cwd_resp(rx.value().bytes());
+                    if (cr.is_ok()) return keel::move(cr.value());
+                    return keel::kNullOpt;
+                }
+            }
+        };
+
+        // Inspector #1 sends SetCwdReq(child_dir) -> reply on insp1, broadcast CwdResp(0u) on primary & insp2
+        ASSERT_TRUE(insp1.send(encode_set_cwd_req(10u, child_dir.as_ref()).value()).is_ok());
+        auto set_msg = waitForResponse(insp1, 10u, IdeMsgType::CwdResp);
+        auto set_resp = decode_cwd_resp(set_msg.reply.bytes());
+        ASSERT_TRUE(set_resp.is_ok());
+        EXPECT_TRUE(set_resp.value().ok);
+        EXPECT_TRUE(keel::fs_same_file(set_resp.value().path.as_ref(), child_dir.as_ref()));
+
+        auto p_bcast1 = waitForCwdBroadcast(primary);
+        ASSERT_TRUE(p_bcast1.has_value());
+        EXPECT_TRUE(p_bcast1->ok);
+        EXPECT_TRUE(keel::fs_same_file(p_bcast1->path.as_ref(), child_dir.as_ref()));
+
+        auto i2_bcast1 = waitForCwdBroadcast(insp2);
+        ASSERT_TRUE(i2_bcast1.has_value());
+        EXPECT_TRUE(i2_bcast1->ok);
+        EXPECT_TRUE(keel::fs_same_file(i2_bcast1->path.as_ref(), child_dir.as_ref()));
+
+        // Primary evaluates `cd ..` -> broadcast CwdResp(0u) on primary, insp1, and insp2 with parent_dir
+        EvalRequest cd_req;
+        cd_req.code = keel::String::from("cd ..");
+        ASSERT_TRUE(primary.send(encode_eval_req(p_req, cd_req).value()).is_ok());
+        auto cd_msg = waitForResponse(primary, p_req++, IdeMsgType::EvalResp);
+        ASSERT_TRUE(decode_eval_resp(cd_msg.reply.bytes()).value().ok);
+        ASSERT_TRUE(cd_msg.cwd.has_value());
+        EXPECT_TRUE(keel::fs_same_file(cd_msg.cwd->path.as_ref(), parent_dir.as_ref()));
+
+        auto i1_bcast2 = waitForCwdBroadcast(insp1);
+        ASSERT_TRUE(i1_bcast2.has_value());
+        EXPECT_TRUE(keel::fs_same_file(i1_bcast2->path.as_ref(), parent_dir.as_ref()));
+
+        auto i2_bcast2 = waitForCwdBroadcast(insp2);
+        ASSERT_TRUE(i2_bcast2.has_value());
+        EXPECT_TRUE(keel::fs_same_file(i2_bcast2->path.as_ref(), parent_dir.as_ref()));
+
+        // Restore original cwd and drain broadcasts before cleanup
+        ASSERT_TRUE(primary.send(encode_set_cwd_req(p_req, orig_cwd.as_ref()).value()).is_ok());
+        (void)waitForResponse(primary, p_req++, IdeMsgType::CwdResp);
+        (void)waitForCwdBroadcast(insp1);
+        (void)waitForCwdBroadcast(insp2);
+
+        keel::discard(keel::fs_remove_all(parent_dir.as_ref()));
     }
 
     // 5. Secondary client sending ShutdownReq or disconnecting MUST NOT terminate the engine

@@ -144,6 +144,14 @@ struct IdeSession::Impl {
         bool broadcast_others = false
     );
     void pushSearchPathIfChanged(keel::ArrayRef<keel::String> prev_paths, keel::ipc::IpcChannel& channel);
+    void pushCwd(
+        keel::u32 req_id,
+        bool ok,
+        keel::StringRef err_msg,
+        keel::ipc::IpcChannel& channel,
+        bool broadcast_others = false
+    );
+    void pushCwdIfChanged(keel::StringRef prev_cwd, keel::ipc::IpcChannel& channel);
 
     bool processFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel);
     keel::i32 runBlocking(keel::ipc::IpcChannel& channel);

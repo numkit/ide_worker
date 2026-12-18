@@ -153,13 +153,7 @@ void IdeSession::Impl::handleDebugStart(const keel::ipc::Frame& req, keel::ipc::
 
     refreshResolverSnapshot();
     finishDebugTransition(req.request_id, st, true, channel);
-    if (engine_.cwd() != prev_cwd) {
-        CwdResponse cwdr;
-        cwdr.ok = true;
-        cwdr.path = engine_.cwd().clone();
-        auto cf = encode_cwd_resp(0u, cwdr);
-        if (cf.is_ok()) keel::discard(channel.send(cf.value()));
-    }
+    pushCwdIfChanged(prev_cwd.as_ref(), channel);
     pushSearchPathIfChanged(prev_paths.as_ref(), channel);
 }
 
@@ -200,13 +194,7 @@ void IdeSession::Impl::handleDebugStep(const keel::ipc::Frame& req, keel::ipc::I
 
     refreshResolverSnapshot();
     finishDebugTransition(req.request_id, st, true, channel);
-    if (engine_.cwd() != prev_cwd) {
-        CwdResponse cwdr;
-        cwdr.ok = true;
-        cwdr.path = engine_.cwd().clone();
-        auto cf = encode_cwd_resp(0u, cwdr);
-        if (cf.is_ok()) keel::discard(channel.send(cf.value()));
-    }
+    pushCwdIfChanged(prev_cwd.as_ref(), channel);
     pushSearchPathIfChanged(prev_paths.as_ref(), channel);
 }
 
@@ -276,13 +264,7 @@ void IdeSession::Impl::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcCha
         }
         try {
             refreshResolverSnapshot();
-            if (engine_.cwd() != prev_cwd) {
-                CwdResponse cwdr;
-                cwdr.ok = true;
-                cwdr.path = engine_.cwd().clone();
-                auto cf = encode_cwd_resp(0u, cwdr);
-                if (cf.is_ok()) keel::discard(channel.send(cf.value()));
-            }
+            pushCwdIfChanged(prev_cwd.as_ref(), channel);
             pushSearchPathIfChanged(prev_paths.as_ref(), channel);
         } catch (...) {
             // Never allow post-eval notification failure to skip EvalResp and wedge the IDE client.
@@ -359,13 +341,7 @@ void IdeSession::Impl::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcCha
             pushWorkspaceSnap(0u, channel);
         }
         pushFigureListIfChanged(channel);
-        if (engine_.cwd() != prev_cwd) {
-            CwdResponse cwdr;
-            cwdr.ok = true;
-            cwdr.path = engine_.cwd().clone();
-            auto cf = encode_cwd_resp(0u, cwdr);
-            if (cf.is_ok()) keel::discard(channel.send(cf.value()));
-        }
+        pushCwdIfChanged(prev_cwd.as_ref(), channel);
         pushSearchPathIfChanged(prev_paths.as_ref(), channel);
     } catch (...) {
         // Never allow post-eval notification failure to skip EvalResp and wedge the IDE client.
