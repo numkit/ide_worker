@@ -455,12 +455,19 @@ bool projectAxesChildSeries(
             const keel::usize src_c = cd.dims().cols();
             if (src_r == 0u || src_c == 0u) break;
             ds.raw_point_count = src_r * src_c;
+            ds.grid_rows = keel::as<keel::u32>(src_r);
+            ds.grid_cols = keel::as<keel::u32>(src_c);
             ds.x = extractVec1D(scene.getProperty(cid, "XData", mr));
             ds.y = extractVec1D(scene.getProperty(cid, "YData", mr));
 
             const keel::usize max_img_dim = keel::max<keel::usize>(512u, keel::min<keel::usize>(2048u, plot_w_px * 2u));
-            const keel::usize dst_r = keel::min(src_r, max_img_dim);
-            const keel::usize dst_c = keel::min(src_c, max_img_dim);
+            const keel::usize max_src_dim = keel::max(src_r, src_c);
+            keel::usize dst_r = src_r;
+            keel::usize dst_c = src_c;
+            if (max_src_dim > max_img_dim) {
+                dst_r = keel::max<keel::usize>(1u, (src_r * max_img_dim + max_src_dim / 2u) / max_src_dim);
+                dst_c = keel::max<keel::usize>(1u, (src_c * max_img_dim + max_src_dim / 2u) / max_src_dim);
+            }
             ds.decimated = (dst_r < src_r || dst_c < src_c);
             ds.image_rows = keel::as<keel::u32>(dst_r);
             ds.image_cols = keel::as<keel::u32>(dst_c);
@@ -551,7 +558,7 @@ bool projectAxesChildSeries(
                 ds.y.push_back(pv[1u]);
                 if (pv.size() >= 3u) ds.z.push_back(pv[2u]);
             }
-            ds.label = propStr(scene, cid, "String", mr);
+            ds.label = propDisplayText(scene, cid, "String", mr);
             const keel::f64 tfs = scene.fontSizeInPoints(cid, mr);
             if (keel::is_finite(tfs) && tfs > 0.0) ds.font_size = keel::as<keel::f32>(tfs);
             if (scene.hasProperty(cid, "FontWeight")) {
@@ -566,6 +573,28 @@ bool projectAxesChildSeries(
                 else if (eqNoCase(ha.as_ref(), "right")) ds.halign = 2u;
                 else ds.halign = 0u;
             }
+            if (scene.hasProperty(cid, "VerticalAlignment")) {
+                const keel::String va = propStr(scene, cid, "VerticalAlignment", mr);
+                if (eqNoCase(va.as_ref(), "top")) ds.valign = 0u;
+                else if (eqNoCase(va.as_ref(), "cap")) ds.valign = 1u;
+                else if (eqNoCase(va.as_ref(), "baseline")) ds.valign = 3u;
+                else if (eqNoCase(va.as_ref(), "bottom")) ds.valign = 4u;
+                else ds.valign = 2u;
+            }
+            if (scene.hasProperty(cid, "Rotation")) {
+                const keel::f64 rot = propScalar(scene, cid, "Rotation", mr);
+                if (keel::is_finite(rot)) ds.text_rotation = keel::as<keel::f32>(rot);
+            }
+            if (scene.hasProperty(cid, "Clipping")) {
+                ds.text_clip = eqNoCase(propStr(scene, cid, "Clipping", mr).as_ref(), "on");
+            }
+            if (scene.hasProperty(cid, "Margin")) {
+                const keel::f64 mg = propScalar(scene, cid, "Margin", mr);
+                if (keel::is_finite(mg) && mg >= 0.0) ds.text_margin = keel::as<keel::f32>(mg);
+            }
+            ds.face_mode = WireColorMode::None;
+            parseColorProp(scene, cid, "BackgroundColor", mr, ds.face_color, ds.face_mode);
+            ds.text_box = (ds.face_mode != WireColorMode::None) || (ds.edge_mode != WireColorMode::None);
             break;
         }
         default:

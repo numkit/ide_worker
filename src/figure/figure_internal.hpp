@@ -93,6 +93,12 @@ struct FastVecReader {
     keel::StringRef prop,
     keel::Allocator* mr
 );
+[[nodiscard]] keel::String propDisplayText(
+    const gfx::GraphicsScene& scene,
+    gfx::NodeId id,
+    keel::StringRef prop,
+    keel::Allocator* mr
+);
 [[nodiscard]] keel::f64 propScalar(
     const gfx::GraphicsScene& scene,
     gfx::NodeId id,

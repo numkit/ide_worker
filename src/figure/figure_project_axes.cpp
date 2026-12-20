@@ -162,10 +162,10 @@ void projectStandardAxes(
     }
 
     if (const gfx::NodeId tid = scene.decorationId(ax_id, gfx::DecorationSlot::Title); tid != gfx::kInvalidNodeId) {
-        dst.title = propStr(scene, tid, "String", mr);
+        dst.title = propDisplayText(scene, tid, "String", mr);
     }
     if (const gfx::NodeId stid = scene.decorationId(ax_id, gfx::DecorationSlot::Subtitle); stid != gfx::kInvalidNodeId) {
-        dst.subtitle = propStr(scene, stid, "String", mr);
+        dst.subtitle = propDisplayText(scene, stid, "String", mr);
     }
 
     const keel::f64 fs = scene.fontSizeInPoints(ax_id, mr);
@@ -212,17 +212,17 @@ void projectStandardAxes(
         dst.y_grid = !scene.hasProperty(ax_id, "RGrid") || eqNoCase(propStr(scene, ax_id, "RGrid", mr).as_ref(), "on");
     } else {
         if (const gfx::NodeId xlbl = scene.decorationId(ax_id, gfx::DecorationSlot::XLabel); xlbl != gfx::kInvalidNodeId) {
-            dst.xlabel = propStr(scene, xlbl, "String", mr);
+            dst.xlabel = propDisplayText(scene, xlbl, "String", mr);
         }
         if (const gfx::NodeId ylbl = scene.decorationId(ax_id, gfx::DecorationSlot::YLabel); ylbl != gfx::kInvalidNodeId) {
-            dst.ylabel = propStr(scene, ylbl, "String", mr);
+            dst.ylabel = propDisplayText(scene, ylbl, "String", mr);
         }
         if (const gfx::NodeId yrlbl = scene.decorationId(ax_id, gfx::DecorationSlot::YLabelRight); yrlbl != gfx::kInvalidNodeId) {
-            dst.ylabel2 = propStr(scene, yrlbl, "String", mr);
+            dst.ylabel2 = propDisplayText(scene, yrlbl, "String", mr);
             dst.yy_enabled = true;
         }
         if (const gfx::NodeId zlbl = scene.decorationId(ax_id, gfx::DecorationSlot::ZLabel); zlbl != gfx::kInvalidNodeId) {
-            dst.zlabel = propStr(scene, zlbl, "String", mr);
+            dst.zlabel = propDisplayText(scene, zlbl, "String", mr);
         }
 
         const gfx::NodeId y_left_id = scene.rulerId(ax_id, 'y');
@@ -370,12 +370,13 @@ void projectStandardAxes(
             dst.colorbar_location.to_ascii_lower_in_place();
             if (dst.colorbar_location.empty()) dst.colorbar_location = keel::String::from("eastoutside");
             if (const gfx::NodeId cbl_id = scene.decorationId(cb_id, gfx::DecorationSlot::XLabel); cbl_id != gfx::kInvalidNodeId) {
-                dst.colorbar_label = propStr(scene, cbl_id, "String", mr);
+                dst.colorbar_label = propDisplayText(scene, cbl_id, "String", mr);
             }
         }
     }
 
-    bool auto_clim_set = (dst.c_hi > dst.c_lo && scene.axesBoundsFlags(ax_id).anyC);
+    const bool manual_clim = eqNoCase(propStr(scene, ax_id, "CLimMode", mr).as_ref(), "manual");
+    bool auto_clim_set = (dst.c_hi > dst.c_lo && (manual_clim || scene.axesBoundsFlags(ax_id).anyC));
 
     // Project all chart children with LOD decimation
     const keel::ArrayRef<gfx::NodeId> ax_children = scene.childIds(ax_id);
@@ -591,7 +592,7 @@ FigureViewResponse buildFigureViewResponse(
     resp.display_title = worker_detail::makeFigureDisplayTitle(resp.fig_number, num_title, resp.name.as_ref());
 
     if (const gfx::NodeId ftitle = scene.decorationId(fig_id, gfx::DecorationSlot::Title); ftitle != gfx::kInvalidNodeId) {
-        resp.super_title = worker_detail::propStr(scene, ftitle, "String", mr);
+        resp.super_title = worker_detail::propDisplayText(scene, ftitle, "String", mr);
         const keel::f64 fs = scene.fontSizeInPoints(ftitle, mr);
         if (keel::is_finite(fs) && fs > 0.0) resp.super_title_font_size = keel::as<keel::f32>(fs);
         resp.super_title_bold = worker_detail::eqNoCase(worker_detail::propStr(scene, ftitle, "FontWeight", mr).as_ref(), "bold");
@@ -623,7 +624,7 @@ FigureViewResponse buildFigureViewResponse(
         } else if (ch_cls == gfx::ClassId::TiledChartLayout) {
             if (resp.super_title.empty()) {
                 if (const gfx::NodeId ttitle = scene.decorationId(cid, gfx::DecorationSlot::Title); ttitle != gfx::kInvalidNodeId) {
-                    resp.super_title = worker_detail::propStr(scene, ttitle, "String", mr);
+                    resp.super_title = worker_detail::propDisplayText(scene, ttitle, "String", mr);
                 }
             }
             const keel::ArrayRef<gfx::NodeId> t_children = scene.childIds(cid);
@@ -644,7 +645,7 @@ FigureViewResponse buildFigureViewResponse(
             an.x2 = an.x1 + pv[2u];
             an.y2 = an.y1 + pv[3u];
             if (scene.hasProperty(cid, "String")) {
-                an.text = worker_detail::propStr(scene, cid, "String", mr);
+                an.text = worker_detail::propDisplayText(scene, cid, "String", mr);
             }
             const keel::f64 afs = scene.fontSizeInPoints(cid, mr);
             if (keel::is_finite(afs) && afs > 0.0) an.font_size = keel::as<keel::f32>(afs);

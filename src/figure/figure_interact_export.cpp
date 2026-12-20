@@ -17,6 +17,7 @@
 #include <numkit/value/cell_ops.hpp>
 #include <numkit/value/string_ops.hpp>
 #include <numkit/value/coercions.hpp>
+#include <numkit/value/subscripts.hpp>
 
 #include "figure/figure_internal.hpp"
 
@@ -71,6 +72,7 @@ FigureHitTestResponse handleFigureHitTest(
     }
 
     keel::f64 best_dist2 = 0.08 * 0.08; // Max normalized snap radius (~8% of plot box)
+    FigureHitTestResponse img_fallback;
 
     const keel::ArrayRef<gfx::NodeId> ax_children = scene.childIds(req.axes_node_id);
     for (keel::usize s_idx = 0u; s_idx < ax_children.size(); ++s_idx) {
@@ -102,29 +104,60 @@ FigureHitTestResponse handleFigureHitTest(
                 const Value xv = scene.getProperty(cid, "XData", mr);
                 const Value yv = scene.getProperty(cid, "YData", mr);
                 keel::ArenaTemp scratch = keel::get_scratch(mr);
-                const keel::ArrayRef<keel::f64> xvv = coerce::viewDouble(xv, scratch);
-                const keel::ArrayRef<keel::f64> yvv = coerce::viewDouble(yv, scratch);
+                const keel::ArrayRef<keel::f64> xvv = xv.isEmpty() ? keel::ArrayRef<keel::f64>{} : coerce::viewDouble(xv, scratch);
+                const keel::ArrayRef<keel::f64> yvv = yv.isEmpty() ? keel::ArrayRef<keel::f64>{} : coerce::viewDouble(yv, scratch);
                 const keel::f64 x0 = (xvv.size() >= 1u) ? xvv[0u] : 1.0;
                 const keel::f64 x1 = (xvv.size() >= 2u) ? xvv[xvv.size() - 1u] : keel::as<keel::f64>(cols);
                 const keel::f64 y0 = (yvv.size() >= 1u) ? yvv[0u] : 1.0;
                 const keel::f64 y1 = (yvv.size() >= 2u) ? yvv[yvv.size() - 1u] : keel::as<keel::f64>(rows);
-                const keel::f64 tx = (cols > 1u && x1 != x0) ? ((req.query_x - x0) / (x1 - x0)) * keel::as<keel::f64>(cols - 1u) : 0.0;
-                const keel::f64 ty = (rows > 1u && y1 != y0) ? ((req.query_y - y0) / (y1 - y0)) * keel::as<keel::f64>(rows - 1u) : 0.0;
-                const keel::i64 ci = keel::round_i64(tx);
-                const keel::i64 ri = keel::round_i64(ty);
-                if (ci >= 0 && ci < keel::as<keel::i64>(cols) && ri >= 0 && ri < keel::as<keel::i64>(rows)) {
-                    const keel::usize r = keel::as<keel::usize>(ri);
-                    const keel::usize c = keel::as<keel::usize>(ci);
-                    const keel::ArrayRef<keel::f64> cdv = coerce::viewDouble(cd, scratch);
-                    resp.found = true;
-                    resp.series_node_id = cid;
-                    resp.point_index = r + c * rows;
-                    resp.exact_x = (cols > 1u) ? (x0 + (x1 - x0) * keel::as<keel::f64>(c) / keel::as<keel::f64>(cols - 1u)) : x0;
-                    resp.exact_y = (rows > 1u) ? (y0 + (y1 - y0) * keel::as<keel::f64>(r) / keel::as<keel::f64>(rows - 1u)) : y0;
-                    resp.exact_c = cdv[r + c * rows];
-                    resp.has_c = true;
-                    resp.series_label = slbl.empty() ? keel::String::from("Image") : slbl.clone();
-                    resp.series_color = scol;
+                const keel::f64 hx = (cols > 1u) ? (0.5 * keel::abs(x1 - x0) / keel::as<keel::f64>(cols - 1u)) : 0.5;
+                const keel::f64 hy = (rows > 1u) ? (0.5 * keel::abs(y1 - y0) / keel::as<keel::f64>(rows - 1u)) : 0.5;
+                const keel::f64 xmin_edge = keel::min(x0, x1) - hx;
+                const keel::f64 xmax_edge = keel::max(x0, x1) + hx;
+                const keel::f64 ymin_edge = keel::min(y0, y1) - hy;
+                const keel::f64 ymax_edge = keel::max(y0, y1) + hy;
+                if (req.query_x >= xmin_edge && req.query_x <= xmax_edge &&
+                    req.query_y >= ymin_edge && req.query_y <= ymax_edge) {
+                    const keel::f64 tx = (cols > 1u && x1 != x0) ? ((req.query_x - x0) / (x1 - x0)) * keel::as<keel::f64>(cols - 1u) : 0.0;
+                    const keel::f64 ty = (rows > 1u && y1 != y0) ? ((req.query_y - y0) / (y1 - y0)) * keel::as<keel::f64>(rows - 1u) : 0.0;
+                    const keel::usize c = keel::as<keel::usize>(
+                        keel::clamp<keel::i64>(keel::round_i64(tx), keel::i64(0), keel::as<keel::i64>(cols) - 1)
+                    );
+                    const keel::usize r = keel::as<keel::usize>(
+                        keel::clamp<keel::i64>(keel::round_i64(ty), keel::i64(0), keel::as<keel::i64>(rows) - 1)
+                    );
+                    img_fallback.found = true;
+                    img_fallback.series_node_id = cid;
+                    img_fallback.point_index = r + c * rows;
+                    img_fallback.exact_x = (cols > 1u) ? (x0 + (x1 - x0) * keel::as<keel::f64>(c) / keel::as<keel::f64>(cols - 1u)) : x0;
+                    img_fallback.exact_y = (rows > 1u) ? (y0 + (y1 - y0) * keel::as<keel::f64>(r) / keel::as<keel::f64>(rows - 1u)) : y0;
+                    img_fallback.right_y_axis = right_y;
+                    img_fallback.series_color = scol;
+                    if (cd.dims().ndim() >= 3 && cd.dims().dim(2) == 3u) {
+                        const keel::usize plane = rows * cols;
+                        const keel::f64 cr = elemAsDouble(cd, r + c * rows);
+                        const keel::f64 cg = elemAsDouble(cd, r + c * rows + plane);
+                        const keel::f64 cb = elemAsDouble(cd, r + c * rows + 2u * plane);
+                        img_fallback.has_c = false;
+                        if (slbl.empty()) {
+                            if (cd.type() == ValueType::UINT8 || cd.type() == ValueType::UINT16) {
+                                img_fallback.series_label = keel::format(
+                                    "RGB({}, {}, {})",
+                                    keel::round_i64(cr),
+                                    keel::round_i64(cg),
+                                    keel::round_i64(cb)
+                                );
+                            } else {
+                                img_fallback.series_label = keel::format("RGB({:.3g}, {:.3g}, {:.3g})", cr, cg, cb);
+                            }
+                        } else {
+                            img_fallback.series_label = slbl.clone();
+                        }
+                    } else {
+                        img_fallback.exact_c = elemAsDouble(cd, r + c * rows);
+                        img_fallback.has_c = true;
+                        img_fallback.series_label = slbl.empty() ? keel::String::from("Image") : slbl.clone();
+                    }
                 }
             }
             continue;
@@ -246,7 +279,10 @@ FigureHitTestResponse handleFigureHitTest(
         }
     }
 
-    return resp;
+    if (resp.found) {
+        return resp;
+    }
+    return img_fallback;
 }
 
 FigureInteractResponse handleFigureInteract(

@@ -54,6 +54,37 @@ namespace worker_detail {
 
 [[nodiscard]] keel::String safeValueToString(const Value& v) {
     if (v.isEmpty()) return {};
+    if (v.isCell()) {
+        keel::String out;
+        for (keel::usize i = 0u; i < v.numel(); ++i) {
+            if (i > 0u) out.push_back('\n');
+            out.append(safeValueToString(cells::at(v, i)));
+        }
+        return out;
+    }
+    if (v.isString() && v.numel() > 1u) {
+        keel::String out;
+        for (keel::usize i = 0u; i < v.numel(); ++i) {
+            if (i > 0u) out.push_back('\n');
+            out.append(strings::elemRef(v, i));
+        }
+        return out;
+    }
+    if (v.isChar() && v.dims().rows() > 1u) {
+        const keel::usize nr = v.dims().rows();
+        const keel::usize nc = v.dims().cols();
+        const keel::StringRef data(v.data<char>(), v.numel());
+        keel::String out;
+        for (keel::usize r = 0u; r < nr; ++r) {
+            if (r > 0u) out.push_back('\n');
+            keel::String row;
+            row.reserve(nc);
+            for (keel::usize c = 0u; c < nc; ++c) row.push_back(data[r + c * nr]);
+            while (!row.empty() && row.back() == ' ') row.pop_back();
+            out.append(row);
+        }
+        return out;
+    }
     if (v.isText()) {
         return v.toString();
     }
@@ -78,6 +109,21 @@ namespace worker_detail {
 ) {
     if (!scene.hasProperty(id, prop)) return {};
     return safeValueToString(scene.getProperty(id, prop, mr));
+}
+
+[[nodiscard]] keel::String propDisplayText(
+    const gfx::GraphicsScene& scene,
+    gfx::NodeId id,
+    keel::StringRef prop,
+    keel::Allocator* mr
+) {
+    keel::String s = propStr(scene, id, prop, mr);
+    if (s.empty()) return s;
+    if (scene.hasProperty(id, "Interpreter") &&
+        eqNoCase(propStr(scene, id, "Interpreter", mr).as_ref(), "none")) {
+        return s;
+    }
+    return figrender::decodeTexString(s.as_ref());
 }
 
 [[nodiscard]] keel::f64 propScalar(
