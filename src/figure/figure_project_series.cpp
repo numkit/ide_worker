@@ -98,6 +98,33 @@ bool projectAxesChildSeries(
                 const keel::String cl_lbl = propStr(scene, cid, "Label", mr);
                 if (!cl_lbl.empty() && ds.label.empty()) ds.label = cl_lbl.clone();
             }
+            ds.halign = 2u;
+            if (scene.hasProperty(cid, "LabelHorizontalAlignment")) {
+                const keel::String ha = propStr(scene, cid, "LabelHorizontalAlignment", mr);
+                if (eqNoCase(ha.as_ref(), "left")) ds.halign = 0u;
+                else if (eqNoCase(ha.as_ref(), "center")) ds.halign = 1u;
+                else ds.halign = 2u;
+            }
+            ds.valign = 0u;
+            if (scene.hasProperty(cid, "LabelVerticalAlignment")) {
+                const keel::String va = propStr(scene, cid, "LabelVerticalAlignment", mr);
+                if (eqNoCase(va.as_ref(), "middle")) ds.valign = 1u;
+                else if (eqNoCase(va.as_ref(), "bottom")) ds.valign = 2u;
+                else ds.valign = 0u;
+            }
+            const keel::f64 cl_fs = scene.fontSizeInPoints(cid, mr);
+            if (keel::is_finite(cl_fs) && cl_fs > 0.0) ds.font_size = keel::as<keel::f32>(cl_fs);
+            if (scene.hasProperty(cid, "FontWeight")) {
+                ds.font_bold = eqNoCase(propStr(scene, cid, "FontWeight", mr).as_ref(), "bold");
+            }
+            if (scene.hasProperty(cid, "FontAngle")) {
+                ds.font_italic = eqNoCase(propStr(scene, cid, "FontAngle", mr).as_ref(), "italic");
+            }
+            ds.face_mode = WireColorMode::Auto;
+            if (scene.hasProperty(cid, "LabelColorMode") &&
+                eqNoCase(propStr(scene, cid, "LabelColorMode", mr).as_ref(), "manual")) {
+                parseColorProp(scene, cid, "LabelColor", mr, ds.face_color, ds.face_mode);
+            }
             break;
         }
         case gfx::ClassId::Stair: {
@@ -410,7 +437,7 @@ bool projectAxesChildSeries(
             const Value yv = scene.getProperty(cid, "YData", mr);
             const Value zv = scene.getProperty(cid, "ZData", mr);
             const Value cv = scene.hasProperty(cid, "CData") ? scene.getProperty(cid, "CData", mr) : Value();
-            extractGrid2DDownsampled(xv, yv, zv, cv, dst.is_3d ? 180u : 360u, ds);
+            extractGrid2DDownsampled(xv, yv, zv, cv, dst.is_3d ? 180u : 362u, ds);
             if (!auto_clim_set && ds.c_max > ds.c_min) {
                 dst.c_lo = ds.c_min;
                 dst.c_hi = ds.c_max;

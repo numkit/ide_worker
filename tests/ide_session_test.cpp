@@ -2525,3 +2525,147 @@ TEST(IdeSessionTest, OptInEngineTelemetryLiveCpuRamAndIdleSettle)
     (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
     thr.value().join();
 }
+
+TEST(IdeSessionTest, CurvilinearSurfaceNodeBudgetAndConstantLineAlignment)
+{
+    keel::ipc::ChannelOptions opts{};
+    opts.magic = kIdeMagic;
+    auto pair = keel::ipc::IpcChannel::create_pair(opts);
+    ASSERT_TRUE(pair.is_ok());
+
+    keel::ipc::IpcChannel client = keel::move(pair.value().first);
+    keel::ipc::IpcChannel server = keel::move(pair.value().second);
+
+    IdeSession session;
+    auto thr = keel::Thread::spawn([&]() {
+        (void)session.runBlocking(server);
+    }, "ide-test-surface");
+    ASSERT_TRUE(thr.is_ok());
+
+    keel::u32 req_id = 1u;
+    keel::i32 fig_id = -1;
+    keel::i32 ax_id = -1;
+    keel::i32 surf_id = -1;
+    keel::i32 line_id = -1;
+    {
+        EvalRequest req;
+        req.code = keel::String::from(
+            "f = figure('Visible', 'off');\n"
+            "[A, R] = meshgrid(linspace(-0.5, 0.5, 65), linspace(1, 100, 700));\n"
+            "X = R .* sin(A); Y = R .* cos(A); C = -30 * ones(size(X)); C(350, 32) = 0;\n"
+            "pcolor(X, Y, C); shading interp; hold on;\n"
+            "plot([0, 0], [10, 90], 'w-.', 'DisplayName', 'Ray');\n"
+            "yline(40, 'w--', 'Bottom', 'LabelHorizontalAlignment', 'left');\n"
+            "yline(80, 'w:', 'Double');\n"
+        );
+        ASSERT_TRUE(client.send(encode_eval_req(req_id, req).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::EvalResp, 15000ULL);
+        auto er = decode_eval_resp(msg.reply.bytes());
+        ASSERT_TRUE(er.is_ok());
+        EXPECT_TRUE(er.value().ok) << er.value().error_msg.c_str();
+        if (msg.figure_list.has_value() && !msg.figure_list->figures.empty()) {
+            fig_id = msg.figure_list->figures[0u].node_id;
+        }
+    }
+
+    {
+        FigureViewRequest freq;
+        freq.fig_node_id = fig_id;
+        freq.viewport_w_px = 640u;
+        freq.viewport_h_px = 480u;
+        ASSERT_TRUE(client.send(encode_figure_view_req(req_id, freq).value()).is_ok());
+        auto view_msg = waitForResponse(client, req_id++, IdeMsgType::FigureViewResp, 15000ULL);
+        auto fv = decode_figure_view_resp(view_msg.reply.bytes());
+        ASSERT_TRUE(fv.is_ok());
+        ASSERT_EQ(fv.value().axes.size(), 1u);
+        ax_id = fv.value().axes[0u].node_id;
+
+        bool saw_surf = false;
+        bool saw_left = false;
+        bool saw_right = false;
+        for (keel::usize i = 0u; i < fv.value().axes[0u].series.size(); ++i) {
+            const auto& s = fv.value().axes[0u].series[i];
+            if (s.kind == WireChartKind::Surface) {
+                saw_surf = true;
+                surf_id = s.node_id;
+                EXPECT_EQ(s.grid_rows, 700u);
+                EXPECT_EQ(s.grid_cols, 65u);
+                EXPECT_FALSE(s.decimated);
+                EXPECT_EQ(s.face_mode, WireColorMode::Interp);
+                EXPECT_EQ(s.edge_mode, WireColorMode::None);
+                EXPECT_DOUBLE_EQ(s.c_min, -30.0);
+                EXPECT_DOUBLE_EQ(s.c_max, 0.0);
+            } else if (s.kind == WireChartKind::Line && s.label == "Ray") {
+                line_id = s.node_id;
+            } else if (s.kind == WireChartKind::ConstantLine && s.label == "Bottom") {
+                saw_left = true;
+                EXPECT_EQ(s.halign, 0u);
+            } else if (s.kind == WireChartKind::ConstantLine && s.label == "Double") {
+                saw_right = true;
+                EXPECT_EQ(s.halign, 2u);
+            }
+        }
+        EXPECT_TRUE(saw_surf);
+        EXPECT_TRUE(saw_left);
+        EXPECT_TRUE(saw_right);
+        EXPECT_GT(surf_id, 0);
+        EXPECT_GT(line_id, 0);
+    }
+
+    // Hit-test inside the curvilinear fan returns interpolated CData (has_c=true, has_z=false)
+    {
+        FigureHitTestRequest hreq;
+        hreq.fig_node_id = fig_id;
+        hreq.axes_node_id = ax_id;
+        hreq.query_x = -20.0;
+        hreq.query_y = 50.0;
+        hreq.x_lo = -50.0; hreq.x_hi = 50.0;
+        hreq.y_lo = 0.0; hreq.y_hi = 100.0;
+        ASSERT_TRUE(client.send(encode_figure_hit_test_req(req_id, hreq).value()).is_ok());
+        auto hmsg = waitForResponse(client, req_id++, IdeMsgType::FigureHitTestResp, 15000ULL);
+        auto hr = decode_figure_hit_test_resp(hmsg.reply.bytes());
+        ASSERT_TRUE(hr.is_ok());
+        EXPECT_TRUE(hr.value().found);
+        EXPECT_EQ(hr.value().series_node_id, surf_id);
+        EXPECT_TRUE(hr.value().has_c);
+        EXPECT_FALSE(hr.value().has_z);
+        EXPECT_NEAR(hr.value().exact_c, -30.0, 1e-6);
+    }
+
+    // Hit-test outside the curvilinear fan returns found=false (no 8% snap to fan border)
+    {
+        FigureHitTestRequest hreq;
+        hreq.fig_node_id = fig_id;
+        hreq.axes_node_id = ax_id;
+        hreq.query_x = -45.0;
+        hreq.query_y = 10.0;
+        hreq.x_lo = -50.0; hreq.x_hi = 50.0;
+        hreq.y_lo = 0.0; hreq.y_hi = 100.0;
+        ASSERT_TRUE(client.send(encode_figure_hit_test_req(req_id, hreq).value()).is_ok());
+        auto hmsg = waitForResponse(client, req_id++, IdeMsgType::FigureHitTestResp, 15000ULL);
+        auto hr = decode_figure_hit_test_resp(hmsg.reply.bytes());
+        ASSERT_TRUE(hr.is_ok());
+        EXPECT_FALSE(hr.value().found);
+    }
+
+    // Hit-test on foreground overlay Line endpoint returns Line node, not Surface
+    {
+        FigureHitTestRequest hreq;
+        hreq.fig_node_id = fig_id;
+        hreq.axes_node_id = ax_id;
+        hreq.query_x = 0.2;
+        hreq.query_y = 10.2;
+        hreq.x_lo = -50.0; hreq.x_hi = 50.0;
+        hreq.y_lo = 0.0; hreq.y_hi = 100.0;
+        ASSERT_TRUE(client.send(encode_figure_hit_test_req(req_id, hreq).value()).is_ok());
+        auto hmsg = waitForResponse(client, req_id++, IdeMsgType::FigureHitTestResp, 15000ULL);
+        auto hr = decode_figure_hit_test_resp(hmsg.reply.bytes());
+        ASSERT_TRUE(hr.is_ok());
+        EXPECT_TRUE(hr.value().found);
+        EXPECT_EQ(hr.value().series_node_id, line_id);
+    }
+
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::ShutdownReq), req_id).is_ok());
+    (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
+    thr.value().join();
+}

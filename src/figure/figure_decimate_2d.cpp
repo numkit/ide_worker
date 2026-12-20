@@ -279,8 +279,22 @@ void extractGrid2DDownsampled(
     if (src_r == 0u || src_c == 0u) return;
 
     dst.raw_point_count = src_r * src_c;
-    const keel::usize dst_r = keel::min(src_r, max_dim);
-    const keel::usize dst_c = keel::min(src_c, max_dim);
+    const keel::usize max_nodes = max_dim * max_dim;
+    keel::usize dst_r = src_r;
+    keel::usize dst_c = src_c;
+    if (src_r * src_c > max_nodes) {
+        const keel::f64 ratio = keel::sqrt(keel::as<keel::f64>(max_nodes) / keel::as<keel::f64>(src_r * src_c));
+        dst_r = keel::clamp<keel::usize>(
+            keel::as<keel::usize>(keel::round_i64(keel::as<keel::f64>(src_r) * ratio)),
+            keel::min<keel::usize>(src_r, 2u),
+            src_r
+        );
+        dst_c = keel::clamp<keel::usize>(
+            keel::as<keel::usize>(keel::round_i64(keel::as<keel::f64>(src_c) * ratio)),
+            keel::min<keel::usize>(src_c, 2u),
+            src_c
+        );
+    }
     dst.decimated = (dst_r < src_r || dst_c < src_c);
     dst.grid_rows = keel::as<keel::u32>(dst_r);
     dst.grid_cols = keel::as<keel::u32>(dst_c);
@@ -295,8 +309,22 @@ void extractGrid2DDownsampled(
     const keel::ArrayRef<keel::f64> yv_dbl = y_val.isNumeric() ? coerce::viewDouble(y_val, scratch) : keel::ArrayRef<keel::f64>{};
     const keel::ArrayRef<keel::f64> cv_dbl = has_c_mat ? coerce::viewDouble(c_val, scratch) : keel::ArrayRef<keel::f64>{};
 
+    // Compute exact color range across the full undecimated source matrix first.
+    keel::f64 c_lo = keel::Limits<keel::f64>::infinity();
+    keel::f64 c_hi = -keel::Limits<keel::f64>::infinity();
+    const keel::ArrayRef<keel::f64> full_c = has_c_mat ? cv_dbl : zv_dbl;
+    for (keel::usize k = 0u; k < full_c.size(); ++k) {
+        const keel::f64 v = full_c[k];
+        if (keel::is_finite(v)) {
+            c_lo = keel::min(c_lo, v);
+            c_hi = keel::max(c_hi, v);
+        }
+    }
+    const keel::f64 c_mid = (keel::is_finite(c_lo) && keel::is_finite(c_hi)) ? (0.5 * (c_lo + c_hi)) : 0.0;
+
     auto mapIdx = [](keel::usize i, keel::usize dst_n, keel::usize src_n) -> keel::usize {
         if (dst_n <= 1u || src_n <= 1u) return 0u;
+        if (i + 1u == dst_n) return src_n - 1u;
         return keel::min(src_n - 1u, (i * (src_n - 1u)) / (dst_n - 1u));
     };
 
@@ -345,21 +373,35 @@ void extractGrid2DDownsampled(
         dst.cdata.resize(dst_r * dst_c);
     }
 
-    keel::f64 c_lo = keel::Limits<keel::f64>::infinity();
-    keel::f64 c_hi = -keel::Limits<keel::f64>::infinity();
+    const bool peak_preserve = dst.decimated && x_is_mat && y_is_mat && has_c_mat;
     for (keel::usize r = 0u; r < dst_r; ++r) {
         const keel::usize sr = mapIdx(r, dst_r, src_r);
+        const keel::usize r0 = (r == 0u) ? 0u : ((r * src_r) / dst_r);
+        const keel::usize r1 = (r + 1u == dst_r) ? src_r : keel::max(r0 + 1u, ((r + 1u) * src_r) / dst_r);
         for (keel::usize c = 0u; c < dst_c; ++c) {
             const keel::usize sc = mapIdx(c, dst_c, src_c);
             const keel::f64 zv = zv_dbl[sr + sc * src_r];
             dst.z[r * dst_c + c] = zv;
-            const keel::f64 cv = has_c_mat ? cv_dbl[sr + sc * src_r] : zv;
             if (has_c_mat) {
+                keel::f64 cv = cv_dbl[sr + sc * src_r];
+                if (peak_preserve && r > 0u && r + 1u < dst_r && c > 0u && c + 1u < dst_c && keel::is_finite(cv)) {
+                    const keel::usize c0 = (c * src_c) / dst_c;
+                    const keel::usize c1 = keel::max(c0 + 1u, ((c + 1u) * src_c) / dst_c);
+                    keel::f64 best_dev = keel::abs(cv - c_mid);
+                    for (keel::usize br = r0; br < r1; ++br) {
+                        for (keel::usize bc = c0; bc < c1; ++bc) {
+                            const keel::f64 sv = cv_dbl[br + bc * src_r];
+                            if (keel::is_finite(sv)) {
+                                const keel::f64 dev = keel::abs(sv - c_mid);
+                                if (dev > best_dev) {
+                                    best_dev = dev;
+                                    cv = sv;
+                                }
+                            }
+                        }
+                    }
+                }
                 dst.cdata[r * dst_c + c] = cv;
-            }
-            if (keel::is_finite(cv)) {
-                c_lo = keel::min(c_lo, cv);
-                c_hi = keel::max(c_hi, cv);
             }
         }
     }
