@@ -49,9 +49,16 @@ void projectHeatmapAxes(
             ax.pos_height = pv[3u];
         }
     }
+    const AxesUiMeta hm_meta = queryAxesUiMeta(scene, hm_id);
     if (scene.hasProperty(hm_id, "Title")) ax.title = propStr(scene, hm_id, "Title", mr);
+    if (ax.title.empty() && !hm_meta.heatmap_title_saved.empty()) ax.title = hm_meta.heatmap_title_saved.clone();
+    ax.title_visible = hm_meta.heatmap_title_vis;
     if (scene.hasProperty(hm_id, "XLabel")) ax.xlabel = propStr(scene, hm_id, "XLabel", mr);
+    if (ax.xlabel.empty() && !hm_meta.heatmap_xlabel_saved.empty()) ax.xlabel = hm_meta.heatmap_xlabel_saved.clone();
+    ax.xlabel_visible = hm_meta.heatmap_xlabel_vis;
     if (scene.hasProperty(hm_id, "YLabel")) ax.ylabel = propStr(scene, hm_id, "YLabel", mr);
+    if (ax.ylabel.empty() && !hm_meta.heatmap_ylabel_saved.empty()) ax.ylabel = hm_meta.heatmap_ylabel_saved.clone();
+    ax.ylabel_visible = hm_meta.heatmap_ylabel_vis;
     if (scene.hasProperty(hm_id, "ColorbarVisible")) {
         ax.colorbar_visible = !eqNoCase(propStr(scene, hm_id, "ColorbarVisible", mr).as_ref(), "off");
     }
@@ -63,8 +70,15 @@ void projectHeatmapAxes(
         ax.x_grid = gv;
         ax.y_grid = gv;
     }
+    if (hm_meta.has_aspect_preset) {
+        ax.aspect_preset = hm_meta.aspect_preset;
+    }
 
-    buildColormapLut256(scene, hm_id, fig_id, mr, ax.colormap_lut, ax.colormap_name);
+    buildColormapLut256(scene, hm_id, fig_id, mr, ax.colormap_lut, ax.colormap_name, ax.colormap_reversed);
+    if (hm_meta.has_colormap_meta) {
+        if (!hm_meta.colormap_name.empty()) ax.colormap_name = hm_meta.colormap_name.clone();
+        ax.colormap_reversed = hm_meta.colormap_reversed;
+    }
 
     const Value cd = scene.hasProperty(hm_id, "ColorData") ? scene.getProperty(hm_id, "ColorData", mr) : Value();
     const keel::usize rows = cd.dims().rows();
@@ -99,6 +113,8 @@ void projectHeatmapAxes(
 
     keel::f64 clo = ds.c_min;
     keel::f64 chi = ds.c_max;
+    const Value* explicit_cl = scene.peekExplicitProperty(hm_id, "ColorLimits");
+    ax.clim_auto = (explicit_cl == nullptr || explicit_cl->isEmpty());
     if (scene.hasProperty(hm_id, "ColorLimits")) {
         const Value cl = scene.getProperty(hm_id, "ColorLimits", mr);
         if (cl.isNumeric() && cl.numel() >= 2u) {
@@ -163,6 +179,7 @@ void projectStandardAxes(
 
     if (const gfx::NodeId tid = scene.decorationId(ax_id, gfx::DecorationSlot::Title); tid != gfx::kInvalidNodeId) {
         dst.title = propDisplayText(scene, tid, "String", mr);
+        dst.title_visible = !eqNoCase(propStr(scene, tid, "Visible", mr).as_ref(), "off");
     }
     if (const gfx::NodeId stid = scene.decorationId(ax_id, gfx::DecorationSlot::Subtitle); stid != gfx::kInvalidNodeId) {
         dst.subtitle = propDisplayText(scene, stid, "String", mr);
@@ -204,25 +221,43 @@ void projectStandardAxes(
             dst.theta_tick_labels = extractStringList(scene.getProperty(ax_id, "ThetaTickLabel", mr));
         }
         dst.theta_clockwise = eqNoCase(propStr(scene, ax_id, "ThetaDir", mr).as_ref(), "clockwise");
+        dst.y_reverse = eqNoCase(propStr(scene, ax_id, "RDir", mr).as_ref(), "reverse");
         if (scene.hasProperty(ax_id, "ThetaZeroLocation")) {
             dst.theta_zero_loc = propStr(scene, ax_id, "ThetaZeroLocation", mr);
             dst.theta_zero_loc.to_ascii_lower_in_place();
         }
         dst.x_grid = !scene.hasProperty(ax_id, "ThetaGrid") || eqNoCase(propStr(scene, ax_id, "ThetaGrid", mr).as_ref(), "on");
         dst.y_grid = !scene.hasProperty(ax_id, "RGrid") || eqNoCase(propStr(scene, ax_id, "RGrid", mr).as_ref(), "on");
+        dst.x_minor_grid = eqNoCase(propStr(scene, ax_id, "ThetaMinorGrid", mr).as_ref(), "on");
+        dst.y_minor_grid = eqNoCase(propStr(scene, ax_id, "RMinorGrid", mr).as_ref(), "on");
+        dst.grid_minor = dst.x_minor_grid || dst.y_minor_grid;
+        if (scene.hasProperty(ax_id, "GridLineStyle")) {
+            dst.grid_line_style = parseWireLineStyle(propStr(scene, ax_id, "GridLineStyle", mr).as_ref());
+        }
+        if (scene.hasProperty(ax_id, "MinorGridLineStyle")) {
+            dst.minor_grid_line_style = parseWireLineStyle(propStr(scene, ax_id, "MinorGridLineStyle", mr).as_ref());
+        }
+        if (scene.hasProperty(ax_id, "GridAlpha")) {
+            const keel::f64 ga = propScalar(scene, ax_id, "GridAlpha", mr, 0.15);
+            if (keel::is_finite(ga)) dst.grid_alpha = keel::as<keel::f32>(keel::clamp(ga, 0.04, 0.65));
+        }
     } else {
         if (const gfx::NodeId xlbl = scene.decorationId(ax_id, gfx::DecorationSlot::XLabel); xlbl != gfx::kInvalidNodeId) {
             dst.xlabel = propDisplayText(scene, xlbl, "String", mr);
+            dst.xlabel_visible = !eqNoCase(propStr(scene, xlbl, "Visible", mr).as_ref(), "off");
         }
         if (const gfx::NodeId ylbl = scene.decorationId(ax_id, gfx::DecorationSlot::YLabel); ylbl != gfx::kInvalidNodeId) {
             dst.ylabel = propDisplayText(scene, ylbl, "String", mr);
+            dst.ylabel_visible = !eqNoCase(propStr(scene, ylbl, "Visible", mr).as_ref(), "off");
         }
         if (const gfx::NodeId yrlbl = scene.decorationId(ax_id, gfx::DecorationSlot::YLabelRight); yrlbl != gfx::kInvalidNodeId) {
             dst.ylabel2 = propDisplayText(scene, yrlbl, "String", mr);
+            dst.y2label_visible = !eqNoCase(propStr(scene, yrlbl, "Visible", mr).as_ref(), "off");
             dst.yy_enabled = true;
         }
         if (const gfx::NodeId zlbl = scene.decorationId(ax_id, gfx::DecorationSlot::ZLabel); zlbl != gfx::kInvalidNodeId) {
             dst.zlabel = propDisplayText(scene, zlbl, "String", mr);
+            dst.zlabel_visible = !eqNoCase(propStr(scene, zlbl, "Visible", mr).as_ref(), "off");
         }
 
         const gfx::NodeId y_left_id = scene.rulerId(ax_id, 'y');
@@ -251,8 +286,22 @@ void projectStandardAxes(
         dst.x_grid = eqNoCase(propStr(scene, ax_id, "XGrid", mr).as_ref(), "on");
         dst.y_grid = eqNoCase(propStr(scene, ax_id, "YGrid", mr).as_ref(), "on");
         dst.z_grid = eqNoCase(propStr(scene, ax_id, "ZGrid", mr).as_ref(), "on");
-        dst.grid_minor = eqNoCase(propStr(scene, ax_id, "XMinorGrid", mr).as_ref(), "on") ||
-                         eqNoCase(propStr(scene, ax_id, "YMinorGrid", mr).as_ref(), "on");
+        dst.x_minor_grid = eqNoCase(propStr(scene, ax_id, "XMinorGrid", mr).as_ref(), "on");
+        dst.y_minor_grid = eqNoCase(propStr(scene, ax_id, "YMinorGrid", mr).as_ref(), "on");
+        dst.z_minor_grid = eqNoCase(propStr(scene, ax_id, "ZMinorGrid", mr).as_ref(), "on");
+        dst.grid_minor = dst.x_minor_grid || dst.y_minor_grid || dst.z_minor_grid;
+        if (scene.hasProperty(ax_id, "GridLineStyle")) {
+            dst.grid_line_style = parseWireLineStyle(propStr(scene, ax_id, "GridLineStyle", mr).as_ref());
+        }
+        if (scene.hasProperty(ax_id, "MinorGridLineStyle")) {
+            dst.minor_grid_line_style = parseWireLineStyle(propStr(scene, ax_id, "MinorGridLineStyle", mr).as_ref());
+        }
+        if (scene.hasProperty(ax_id, "GridAlpha")) {
+            const keel::f64 ga = propScalar(scene, ax_id, "GridAlpha", mr, 0.15);
+            if (keel::is_finite(ga)) dst.grid_alpha = keel::as<keel::f32>(keel::clamp(ga, 0.04, 0.65));
+        }
+        dst.tight_limits = eqNoCase(propStr(scene, ax_id, "XLimitMethod", mr).as_ref(), "tight") &&
+                           eqNoCase(propStr(scene, ax_id, "YLimitMethod", mr).as_ref(), "tight");
 
         if (eqNoCase(propStr(scene, ax_id, "DataAspectRatioMode", mr).as_ref(), "manual")) {
             const Value dar = scene.getProperty(ax_id, "DataAspectRatio", mr);
@@ -340,7 +389,26 @@ void projectStandardAxes(
         dst.is_3d = !(keel::abs(dst.view_az) < 1e-6 && keel::abs(dst.view_el - 90.0) < 1e-6);
     }
 
-    buildColormapLut256(scene, ax_id, fig_id, mr, dst.colormap_lut, dst.colormap_name);
+    const AxesUiMeta ax_meta = queryAxesUiMeta(scene, ax_id);
+    if (ax_meta.has_aspect_preset) {
+        dst.aspect_preset = ax_meta.aspect_preset;
+    } else if (dst.has_data_aspect && dst.tight_limits && keel::abs(dst.dar_x - dst.dar_y) < 1e-6) {
+        dst.aspect_preset = 4u; // Image
+    } else if (dst.has_data_aspect && keel::abs(dst.dar_x - dst.dar_y) < 1e-6) {
+        dst.aspect_preset = 1u; // Equal
+    } else if (dst.has_pba && keel::abs(dst.pba_x - dst.pba_y) < 1e-6) {
+        dst.aspect_preset = 2u; // Square
+    } else if (dst.tight_limits) {
+        dst.aspect_preset = 3u; // Tight
+    } else {
+        dst.aspect_preset = 0u; // Auto
+    }
+
+    buildColormapLut256(scene, ax_id, fig_id, mr, dst.colormap_lut, dst.colormap_name, dst.colormap_reversed);
+    if (ax_meta.has_colormap_meta) {
+        if (!ax_meta.colormap_name.empty()) dst.colormap_name = ax_meta.colormap_name.clone();
+        dst.colormap_reversed = ax_meta.colormap_reversed;
+    }
 
     // Apply live interactive viewport overrides (if client is mid-pan/zoom)
     const WireAxesViewOverride* ov = findAxesOverride(req, ax_id);
@@ -376,7 +444,27 @@ void projectStandardAxes(
     }
 
     const bool manual_clim = eqNoCase(propStr(scene, ax_id, "CLimMode", mr).as_ref(), "manual");
+    dst.clim_auto = !manual_clim;
     bool auto_clim_set = (dst.c_hi > dst.c_lo && (manual_clim || scene.axesBoundsFlags(ax_id).anyC));
+
+    // Cache axes ColorOrder rows once for auto-cycled SeriesIndex detection.
+    keel::Array<WireRgb> ax_order_rgb;
+    if (scene.hasProperty(ax_id, "ColorOrder")) {
+        const Value co = scene.getProperty(ax_id, "ColorOrder", mr);
+        if (co.isNumeric() && co.dims().cols() == 3u && co.dims().rows() > 0u) {
+            const keel::usize nRows = co.dims().rows();
+            keel::ArenaTemp scratch = keel::get_scratch(mr);
+            const keel::ArrayRef<keel::f64> cov = coerce::viewDouble(co, scratch);
+            ax_order_rgb.resize(nRows);
+            for (keel::usize r = 0u; r < nRows; ++r) {
+                ax_order_rgb[r] = WireRgb(
+                    clampByte01(cov[r + 0u * nRows]),
+                    clampByte01(cov[r + 1u * nRows]),
+                    clampByte01(cov[r + 2u * nRows])
+                );
+            }
+        }
+    }
 
     // Project all chart children with LOD decimation
     const keel::ArrayRef<gfx::NodeId> ax_children = scene.childIds(ax_id);
@@ -436,7 +524,17 @@ void projectStandardAxes(
         if (!projectAxesChildSeries(scene, cid, ch_cls, plot_w_px, auto_clim_set, mr, dst, ds)) {
             continue;
         }
+        const keel::i32 s_idx_1 = extractSeriesIndex1Based(scene, cid, mr);
+        if (s_idx_1 >= 1 && !ax_order_rgb.empty() &&
+            checkSeriesColorMatchesOrder(scene, cid, ch_cls, ax_order_rgb.as_ref(), s_idx_1, mr)) {
+            ds.series_index = s_idx_1 - 1;
+        }
         dst.series.push_back(keel::move(ds));
+    }
+
+    dst.has_3d_content = dst.is_3d || ax_meta.has_3d_content || scene.axesBoundsFlags(ax_id).anyZ;
+    if (dst.has_3d_content) {
+        recordAxesHas3DContent(scene, ax_id, true);
     }
 
     // Project Legend entries (linking each entry to its `series_node_id` so clicking legend toggles visibility!)
@@ -487,13 +585,15 @@ void projectStandardAxes(
 } // namespace worker_detail
 
 keel::u64 currentSceneGeneration(const StandardEngine& engine) noexcept {
-    return numkit::gfx::scene(engine).generation();
+    const gfx::GraphicsScene& scene = numkit::gfx::scene(engine);
+    return scene.generation() + worker_detail::uiPatchGeneration(scene);
 }
 
 FigureListResponse buildFigureListResponse(const StandardEngine& engine) {
     const gfx::GraphicsScene& scene = numkit::gfx::scene(engine);
+    const keel::u64 ui_gen = worker_detail::uiPatchGeneration(scene);
     FigureListResponse resp;
-    resp.scene_generation = scene.generation();
+    resp.scene_generation = scene.generation() + ui_gen;
     resp.current_figure_id = scene.currentFigureId();
 
     if (!scene.hasNode(scene.rootId())) return resp;
@@ -510,7 +610,7 @@ FigureListResponse buildFigureListResponse(const StandardEngine& engine) {
         WireFigureSummary sum;
         sum.node_id = fid;
         sum.number = (fig_num > 0) ? fig_num : keel::as<keel::i32>(resp.figures.size() + 1u);
-        sum.generation = scene.nodeVersion(fid);
+        sum.generation = scene.nodeVersion(fid) + ui_gen;
         sum.visible = !scene.hasProperty(fid, "Visible") ||
                       !worker_detail::eqNoCase(worker_detail::propStr(scene, fid, "Visible", mr).as_ref(), "off");
         sum.number_title = !scene.hasProperty(fid, "NumberTitle") ||
@@ -543,6 +643,7 @@ FigureViewResponse buildFigureViewResponse(
     FigureViewResponse resp;
     const gfx::GraphicsScene& scene = numkit::gfx::scene(engine);
     keel::Allocator* mr = engine.allocator();
+    worker_detail::reconcileFigureStylesAfterEngineMutation(scene, mr);
 
     gfx::NodeId fig_id = req.fig_node_id;
     if (fig_id == gfx::kInvalidNodeId || !scene.hasNode(fig_id)) {
@@ -566,7 +667,7 @@ FigureViewResponse buildFigureViewResponse(
     resp.fig_node_id = fig_id;
     resp.fig_number = (fig_num > 0) ? fig_num : 1;
     resp.current_axes_id = scene.currentAxesId(fig_id);
-    resp.scene_generation = scene.generation();
+    resp.scene_generation = scene.generation() + worker_detail::uiPatchGeneration(scene);
 
     if (scene.hasProperty(fig_id, "Position")) {
         const Value fpos = scene.getProperty(fig_id, "Position", mr);
@@ -591,8 +692,14 @@ FigureViewResponse buildFigureViewResponse(
     }
     resp.display_title = worker_detail::makeFigureDisplayTitle(resp.fig_number, num_title, resp.name.as_ref());
 
+    const worker_detail::FigureUiMeta fig_meta = worker_detail::queryFigureUiMeta(scene, fig_id);
+    resp.canvas_theme = fig_meta.canvas_theme;
+    resp.series_palette = fig_meta.series_palette;
+    resp.has_custom_series_palette = fig_meta.has_custom_series_palette;
+
     if (const gfx::NodeId ftitle = scene.decorationId(fig_id, gfx::DecorationSlot::Title); ftitle != gfx::kInvalidNodeId) {
         resp.super_title = worker_detail::propDisplayText(scene, ftitle, "String", mr);
+        resp.super_title_visible = !worker_detail::eqNoCase(worker_detail::propStr(scene, ftitle, "Visible", mr).as_ref(), "off");
         const keel::f64 fs = scene.fontSizeInPoints(ftitle, mr);
         if (keel::is_finite(fs) && fs > 0.0) resp.super_title_font_size = keel::as<keel::f32>(fs);
         resp.super_title_bold = worker_detail::eqNoCase(worker_detail::propStr(scene, ftitle, "FontWeight", mr).as_ref(), "bold");
@@ -625,6 +732,7 @@ FigureViewResponse buildFigureViewResponse(
             if (resp.super_title.empty()) {
                 if (const gfx::NodeId ttitle = scene.decorationId(cid, gfx::DecorationSlot::Title); ttitle != gfx::kInvalidNodeId) {
                     resp.super_title = worker_detail::propDisplayText(scene, ttitle, "String", mr);
+                    resp.super_title_visible = !worker_detail::eqNoCase(worker_detail::propStr(scene, ttitle, "Visible", mr).as_ref(), "off");
                 }
             }
             const keel::ArrayRef<gfx::NodeId> t_children = scene.childIds(cid);

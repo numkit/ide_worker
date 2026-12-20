@@ -122,7 +122,81 @@ void buildColormapLut256(
     gfx::NodeId fig_id,
     keel::Allocator* mr,
     keel::Array<WireRgb>& out_lut,
-    keel::String& out_name
+    keel::String& out_name,
+    bool& out_reversed
+);
+[[nodiscard]] bool detectBuiltinColormap(
+    keel::ArrayRef<WireRgb> lut256,
+    keel::String& out_name,
+    bool& out_reversed
+);
+
+struct FigureUiMeta {
+    keel::u8 canvas_theme = 0u;
+    bool ide_is_dark = false;
+    keel::u8 series_palette = 0u;
+    bool has_custom_series_palette = false;
+};
+
+struct AxesUiMeta {
+    bool has_3d_content = false;
+    bool has_aspect_preset = false;
+    keel::u8 aspect_preset = 0u;
+    bool has_colormap_meta = false;
+    keel::String colormap_name{};
+    bool colormap_reversed = false;
+    bool heatmap_title_vis = true;
+    bool heatmap_xlabel_vis = true;
+    bool heatmap_ylabel_vis = true;
+    keel::String heatmap_title_saved{};
+    keel::String heatmap_xlabel_saved{};
+    keel::String heatmap_ylabel_saved{};
+
+    [[nodiscard]] AxesUiMeta clone() const {
+        AxesUiMeta out;
+        out.has_3d_content = has_3d_content;
+        out.has_aspect_preset = has_aspect_preset;
+        out.aspect_preset = aspect_preset;
+        out.has_colormap_meta = has_colormap_meta;
+        out.colormap_name = colormap_name.clone();
+        out.colormap_reversed = colormap_reversed;
+        out.heatmap_title_vis = heatmap_title_vis;
+        out.heatmap_xlabel_vis = heatmap_xlabel_vis;
+        out.heatmap_ylabel_vis = heatmap_ylabel_vis;
+        out.heatmap_title_saved = heatmap_title_saved.clone();
+        out.heatmap_xlabel_saved = heatmap_xlabel_saved.clone();
+        out.heatmap_ylabel_saved = heatmap_ylabel_saved.clone();
+        return out;
+    }
+};
+
+[[nodiscard]] FigureUiMeta queryFigureUiMeta(const gfx::GraphicsScene& scene, gfx::NodeId fig_id);
+[[nodiscard]] AxesUiMeta queryAxesUiMeta(const gfx::GraphicsScene& scene, gfx::NodeId ax_id);
+void recordAxesHas3DContent(const gfx::GraphicsScene& scene, gfx::NodeId ax_id, bool has_3d);
+void resetFigureUiMeta(const gfx::GraphicsScene& scene, gfx::NodeId fig_id);
+[[nodiscard]] keel::u64 uiPatchGeneration(const gfx::GraphicsScene& scene) noexcept;
+void bumpUiPatchGeneration(const gfx::GraphicsScene& scene) noexcept;
+void reconcileFigureStylesAfterEngineMutation(const gfx::GraphicsScene& scene, keel::Allocator* mr);
+
+[[nodiscard]] keel::i32 extractSeriesIndex1Based(
+    const gfx::GraphicsScene& scene,
+    gfx::NodeId cid,
+    keel::Allocator* mr
+) noexcept;
+[[nodiscard]] bool isAutoCycledSeries(
+    const gfx::GraphicsScene& scene,
+    gfx::NodeId ax_id,
+    gfx::NodeId cid,
+    keel::i32 series_idx_1based,
+    keel::Allocator* mr
+);
+[[nodiscard]] bool checkSeriesColorMatchesOrder(
+    const gfx::GraphicsScene& scene,
+    gfx::NodeId cid,
+    gfx::ClassId ch_cls,
+    const keel::ArrayRef<WireRgb> order_rgb,
+    keel::i32 series_idx_1based,
+    keel::Allocator* mr
 );
 [[nodiscard]] bool checkNonDecreasingX(const FastVecReader& xr, keel::usize n) noexcept;
 [[nodiscard]] keel::usize lowerBoundX(const FastVecReader& xr, keel::usize n, keel::f64 target) noexcept;

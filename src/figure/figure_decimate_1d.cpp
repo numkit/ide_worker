@@ -197,16 +197,88 @@ void parseColorProp(
     }
 }
 
+[[nodiscard]] bool detectBuiltinColormap(
+    keel::ArrayRef<WireRgb> lut256,
+    keel::String& out_name,
+    bool& out_reversed
+) {
+    out_name.clear();
+    out_reversed = false;
+    if (lut256.size() != 256u) {
+        return false;
+    }
+    static constexpr keel::StringRef kNames[] = {
+        "parula", "turbo", "viridis", "plasma", "inferno", "magma", "cividis",
+        "gray", "bone", "hot", "copper", "pink",
+        "coolwarm", "jet", "hsv", "cool", "winter", "autumn", "spring", "summer",
+    };
+    static constexpr keel::usize kSamples[] = {0u, 32u, 64u, 96u, 128u, 160u, 192u, 224u, 255u};
+    constexpr keel::usize kNumNames = sizeof(kNames) / sizeof(kNames[0]);
+    constexpr keel::usize kNumSamples = sizeof(kSamples) / sizeof(kSamples[0]);
+
+    auto chanDiff = [](keel::u8 a, keel::u8 b) noexcept -> keel::i32 {
+        const keel::i32 d = keel::as<keel::i32>(a) - keel::as<keel::i32>(b);
+        return (d < 0) ? -d : d;
+    };
+
+    for (keel::usize ni = 0u; ni < kNumNames; ++ni) {
+        keel::i32 pal_n = 0;
+        const keel::u8* pal = figrender::namedPalette(kNames[ni], pal_n);
+        if (pal == nullptr || pal_n < 256) {
+            continue;
+        }
+        bool match_fwd = true;
+        bool match_rev = true;
+        for (keel::usize si = 0u; si < kNumSamples; ++si) {
+            const keel::usize idx = kSamples[si];
+            const WireRgb c = lut256[idx];
+            if (match_fwd) {
+                const keel::usize o = idx * 3u;
+                if (chanDiff(c.r, pal[o + 0u]) > 3 ||
+                    chanDiff(c.g, pal[o + 1u]) > 3 ||
+                    chanDiff(c.b, pal[o + 2u]) > 3) {
+                    match_fwd = false;
+                }
+            }
+            if (match_rev) {
+                const keel::usize o = (255u - idx) * 3u;
+                if (chanDiff(c.r, pal[o + 0u]) > 3 ||
+                    chanDiff(c.g, pal[o + 1u]) > 3 ||
+                    chanDiff(c.b, pal[o + 2u]) > 3) {
+                    match_rev = false;
+                }
+            }
+            if (!match_fwd && !match_rev) {
+                break;
+            }
+        }
+        if (match_fwd) {
+            out_name = keel::String::from(kNames[ni]);
+            out_reversed = false;
+            return true;
+        }
+        if (match_rev) {
+            out_name = keel::String::from(kNames[ni]);
+            out_reversed = true;
+            return true;
+        }
+    }
+    return false;
+}
+
 void buildColormapLut256(
     const gfx::GraphicsScene& scene,
     gfx::NodeId ax_id,
     gfx::NodeId fig_id,
     keel::Allocator* mr,
     keel::Array<WireRgb>& out_lut,
-    keel::String& out_name
+    keel::String& out_name,
+    bool& out_reversed
 ) {
     out_lut.clear();
     out_lut.resize(256u);
+    out_name.clear();
+    out_reversed = false;
 
     auto resampleTable = [&](const WireRgb* src, keel::usize n) {
         if (n == 0u) return;
@@ -250,8 +322,9 @@ void buildColormapLut256(
                 );
             }
             resampleTable(src.data(), rows);
-            if (out_name.empty()) {
+            if (!detectBuiltinColormap(out_lut.as_ref(), out_name, out_reversed)) {
                 out_name = keel::String::from("parula");
+                out_reversed = false;
             }
             return;
         }
@@ -269,6 +342,7 @@ void buildColormapLut256(
         resampleTable(src.data(), n);
     }
     out_name = keel::String::from("parula");
+    out_reversed = false;
 }
 
 // ============================================================================

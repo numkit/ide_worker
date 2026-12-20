@@ -1,5 +1,6 @@
 #include "session/session_state.hpp"
 
+#include "figure/figure_internal.hpp"
 #include "figure/figure_service.hpp"
 #include "format/value_format.hpp"
 #include "workspace/var_service.hpp"
@@ -7,6 +8,7 @@
 #include <keel/exception.h>
 #include <keel/format.h>
 #include <keel/math.h>
+#include <numkit/graphics/graphics_scene.hpp>
 #include <numkit/graphics/library.hpp>
 
 namespace numkit::ide {
@@ -169,6 +171,7 @@ void IdeSession::Impl::handleDebugStart(const keel::ipc::Frame& req, keel::ipc::
         debugSession_.setBreakpoints(dreq.breakpoints.as_ref());
     }
 
+    worker_detail::reconcileFigureStylesAfterEngineMutation(numkit::gfx::scene(engine_), engine_.allocator());
     refreshResolverSnapshot();
     finishDebugTransition(req.request_id, st, true, channel);
     pushCwdIfChanged(prev_cwd.as_ref(), channel);
@@ -220,6 +223,7 @@ void IdeSession::Impl::handleDebugStep(const keel::ipc::Frame& req, keel::ipc::I
     }
     engine_.clearCancel();
 
+    worker_detail::reconcileFigureStylesAfterEngineMutation(numkit::gfx::scene(engine_), engine_.allocator());
     refreshResolverSnapshot();
     finishDebugTransition(req.request_id, st, true, channel);
     pushCwdIfChanged(prev_cwd.as_ref(), channel);
@@ -374,6 +378,7 @@ void IdeSession::Impl::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcCha
     }
 
     try {
+        worker_detail::reconcileFigureStylesAfterEngineMutation(numkit::gfx::scene(engine_), engine_.allocator());
         refreshResolverSnapshot();
         if (ereq.emit_workspace_snap) {
             pushWorkspaceSnap(0u, channel);
