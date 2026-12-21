@@ -1365,20 +1365,25 @@ TEST(IdeSessionTest, ClcEmitsClearScreenInEvalAndDebug)
         EXPECT_TRUE(dr.value().paused);
         EXPECT_EQ(dr.value().line, 4u);
 
-        // Expect clear_screen BEFORE "after_dbg_clc", and NO "before_dbg_clc"
+        // Live DebugSession streaming matches EvalReq: "before_dbg_clc" -> clear_screen -> "after_dbg_clc"
+        keel::usize before_idx = keel::kInvalidIndex;
         keel::usize clr_idx = keel::kInvalidIndex;
         keel::usize after_idx = keel::kInvalidIndex;
         for (keel::usize i = 0u; i < msg.stdouts.size(); ++i) {
+            if (msg.stdouts[i].text.as_ref().find("before_dbg_clc") != keel::kInvalidIndex) {
+                before_idx = i;
+            }
             if (msg.stdouts[i].clear_screen) {
                 clr_idx = i;
             }
-            EXPECT_EQ(msg.stdouts[i].text.as_ref().find("before_dbg_clc"), keel::kInvalidIndex);
             if (msg.stdouts[i].text.as_ref().find("after_dbg_clc") != keel::kInvalidIndex) {
                 after_idx = i;
             }
         }
+        ASSERT_NE(before_idx, keel::kInvalidIndex);
         ASSERT_NE(clr_idx, keel::kInvalidIndex);
         ASSERT_NE(after_idx, keel::kInvalidIndex);
+        EXPECT_LT(before_idx, clr_idx);
         EXPECT_LT(clr_idx, after_idx);
 
         // Paused K>> `disp('drop_k'); clc; disp('keep_k')` emits clear_screen then "keep_k"
@@ -2942,4 +2947,353 @@ TEST(IdeSessionTest, FileBreakpointsDoNotCrossTriggerAndCancelInterruptsDebugCon
     (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
     thr.value().join();
     keel::discard(keel::fs_remove_all(dir.as_ref()));
+}
+
+TEST(IdeSessionTest, LiveDrawnowStreamingAndMidEvalInteractivity) {
+    auto pair_res = keel::ipc::IpcChannel::create_pair({.magic = kIdeMagic});
+    ASSERT_TRUE(pair_res.is_ok());
+    keel::ipc::IpcChannel client = keel::move(pair_res.value().first);
+    keel::ipc::IpcChannel server = keel::move(pair_res.value().second);
+
+    IdeSession session;
+    auto thr = keel::Thread::spawn([&]() {
+        (void)session.runBlocking(server);
+    }, "nk-live-fig-test");
+    ASSERT_TRUE(thr.is_ok());
+
+    keel::u32 req_id = 1u;
+
+    // Invalid drawnow modifier errors cleanly without breaking the session.
+    {
+        EvalRequest bad;
+        bad.code = keel::String::from("drawnow('bogus_option');");
+        auto bf = encode_eval_req(req_id, bad);
+        ASSERT_TRUE(bf.is_ok() && client.send(bf.value()).is_ok());
+        auto bmsg = waitForResponse(client, req_id++, IdeMsgType::EvalResp, 5000ULL);
+        auto bresp = decode_eval_resp(bmsg.reply.bytes());
+        ASSERT_TRUE(bresp.is_ok());
+        EXPECT_FALSE(bresp.value().ok);
+        EXPECT_EQ(bresp.value().error_id, "numkit:drawnow:InvalidOption");
+    }
+
+    // Start a live animation loop that creates a figure, updates CData, calls drawnow & pause.
+    EvalRequest live;
+    live.code = keel::String::from(
+        "f = figure('Name', 'LiveTest');\n"
+        "M = zeros(4, 4);\n"
+        "h = imagesc(M);\n"
+        "drawnow;\n"
+        "for k = 1:25\n"
+        "    M(1, 1) = k;\n"
+        "    set(h, 'CData', M);\n"
+        "    drawnow('limitrate');\n"
+        "    pause(0.025);\n"
+        "end\n"
+        "drawnow('nocallbacks');\n"
+    );
+    auto lf = encode_eval_req(req_id, live);
+    ASSERT_TRUE(lf.is_ok() && client.send(lf.value()).is_ok());
+    const keel::u32 live_eval_id = req_id++;
+
+    bool saw_pushed_list = false;
+    bool saw_pushed_view = false;
+    bool saw_eval_done = false;
+    bool sent_mid_interact = false;
+    bool saw_mid_interact_resp = false;
+    keel::i32 fig_id = -1;
+    keel::u32 interact_req_id = 0u;
+    keel::u64 ack_seq = 0u;
+    keel::f64 max_seen_cmax = -1.0;
+
+    const keel::u64 deadline = keel::monotonic_ns() + 10000000000ULL;
+    while ((!saw_eval_done || !saw_mid_interact_resp) && keel::monotonic_ns() < deadline) {
+        auto rx = client.try_recv();
+        ASSERT_TRUE(rx.is_ok());
+        if (!rx.value().has_value()) {
+            keel::sleep_ms(2u);
+            continue;
+        }
+        const keel::ipc::Frame& fr = rx.value().value();
+        const IdeMsgType mt = static_cast<IdeMsgType>(fr.msg_type);
+        if (mt == IdeMsgType::FigureListResp && fr.request_id == 0u) {
+            auto fl = decode_figure_list_resp(fr.bytes());
+            ASSERT_TRUE(fl.is_ok());
+            if (!fl.value().figures.empty()) {
+                saw_pushed_list = true;
+                fig_id = fl.value().current_figure_id;
+            }
+        } else if (mt == IdeMsgType::FigureViewResp && fr.request_id == 0u) {
+            auto vr = decode_figure_view_resp(fr.bytes());
+            ASSERT_TRUE(vr.is_ok());
+            if (vr.value().ok && !vr.value().axes.empty() && !vr.value().axes[0].series.empty()) {
+                saw_pushed_view = true;
+                const auto& ser = vr.value().axes[0].series[0];
+                if (!ser.image_pixels.empty()) {
+                    max_seen_cmax = keel::max(max_seen_cmax, ser.c_max);
+                }
+                auto ack = encode_figure_frame_ack_req(req_id++, ++ack_seq);
+                if (ack.is_ok()) keel::discard(client.send(ack.value()));
+            }
+            if (!sent_mid_interact && !saw_eval_done && fig_id > 0) {
+                FigureInteractRequest ireq;
+                ireq.kind = FigureInteractKind::ActivateFigure;
+                ireq.fig_node_id = fig_id;
+                interact_req_id = req_id++;
+                auto irf = encode_figure_interact_req(interact_req_id, ireq);
+                ASSERT_TRUE(irf.is_ok() && client.send(irf.value()).is_ok());
+                sent_mid_interact = true;
+            }
+        } else if (mt == IdeMsgType::FigureInteractResp && fr.request_id == interact_req_id) {
+            auto ir = decode_figure_interact_resp(fr.bytes());
+            ASSERT_TRUE(ir.is_ok());
+            EXPECT_TRUE(ir.value().ok);
+            saw_mid_interact_resp = true;
+        } else if (mt == IdeMsgType::EvalResp && fr.request_id == live_eval_id) {
+            auto er = decode_eval_resp(fr.bytes());
+            ASSERT_TRUE(er.is_ok());
+            EXPECT_TRUE(er.value().ok) << er.value().error_msg.c_str();
+            saw_eval_done = true;
+            if (!sent_mid_interact) {
+                saw_mid_interact_resp = true;
+            }
+        }
+    }
+
+    EXPECT_TRUE(saw_pushed_list);
+    EXPECT_TRUE(saw_pushed_view);
+    EXPECT_TRUE(saw_eval_done);
+    EXPECT_TRUE(sent_mid_interact);
+    EXPECT_TRUE(saw_mid_interact_resp);
+    EXPECT_DOUBLE_EQ(max_seen_cmax, 25.0);
+
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::ShutdownReq), req_id).is_ok());
+    (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
+    thr.value().join();
+}
+
+TEST(IdeSessionTest, DebugSessionLiveStdoutAndCoherentBackpressure) {
+    auto pair_res = keel::ipc::IpcChannel::create_pair({.magic = kIdeMagic});
+    ASSERT_TRUE(pair_res.is_ok());
+    keel::ipc::IpcChannel client = keel::move(pair_res.value().first);
+    keel::ipc::IpcChannel server = keel::move(pair_res.value().second);
+
+    IdeSession session;
+    auto thr = keel::Thread::spawn([&]() {
+        (void)session.runBlocking(server);
+    }, "nk-dbg-live-test");
+    ASSERT_TRUE(thr.is_ok());
+
+    keel::u32 req_id = 1u;
+
+    // 1. Enable Stop on Error so EvalReq executes inside DebugSession.
+    {
+        SyncBreakpointsRequest sb;
+        sb.stop_on_error = true;
+        auto sbf = encode_sync_breakpoints_req(req_id++, sb);
+        ASSERT_TRUE(sbf.is_ok() && client.send(sbf.value()).is_ok());
+    }
+    // Synchronize via Ping/Pong so reader thread processes SyncBreakpointsReq before EvalReq.
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::PingReq), req_id).is_ok());
+    (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
+
+    // Run live stdout + drawnow loop inside DebugSession.
+    EvalRequest dbg_live;
+    dbg_live.code = keel::String::from(
+        "fprintf('LIVE_BANNER\\n');\n"
+        "f = figure('Name', 'DbgLive');\n"
+        "M = zeros(4, 4);\n"
+        "h = imagesc(M);\n"
+        "drawnow;\n"
+        "for k = 1:8\n"
+        "    M(1, 1) = k;\n"
+        "    set(h, 'CData', M);\n"
+        "    drawnow;\n"
+        "    pause(0.025);\n"
+        "end\n"
+    );
+    auto dlf = encode_eval_req(req_id, dbg_live);
+    ASSERT_TRUE(dlf.is_ok() && client.send(dlf.value()).is_ok());
+    const keel::u32 dbg_eval_id = req_id++;
+
+    bool saw_stdout_before_done = false;
+    bool saw_view_before_done = false;
+    bool saw_eval_done = false;
+    keel::u64 ack_seq = 0u;
+    keel::f64 last_cmax = -1.0;
+
+    const keel::u64 deadline1 = keel::monotonic_ns() + 10000000000ULL;
+    while (!saw_eval_done && keel::monotonic_ns() < deadline1) {
+        auto rx = client.try_recv();
+        ASSERT_TRUE(rx.is_ok());
+        if (!rx.value().has_value()) {
+            keel::sleep_ms(2u);
+            continue;
+        }
+        const keel::ipc::Frame& fr = rx.value().value();
+        const IdeMsgType mt = static_cast<IdeMsgType>(fr.msg_type);
+        if (mt == IdeMsgType::StdoutChunkEvt) {
+            auto evt = decode_stdout_chunk(fr.bytes());
+            if (evt.is_ok() && evt.value().text.as_ref().find("LIVE_BANNER") != keel::kInvalidIndex) {
+                saw_stdout_before_done = true;
+            }
+        } else if (mt == IdeMsgType::FigureViewResp && fr.request_id == 0u) {
+            auto vr = decode_figure_view_resp(fr.bytes());
+            ASSERT_TRUE(vr.is_ok());
+            if (vr.value().ok && !vr.value().axes.empty() && !vr.value().axes[0].series.empty()) {
+                saw_view_before_done = true;
+                last_cmax = vr.value().axes[0].series[0].c_max;
+                auto ack = encode_figure_frame_ack_req(req_id++, ++ack_seq);
+                if (ack.is_ok()) keel::discard(client.send(ack.value()));
+            }
+        } else if (mt == IdeMsgType::EvalResp && fr.request_id == dbg_eval_id) {
+            auto er = decode_eval_resp(fr.bytes());
+            ASSERT_TRUE(er.is_ok());
+            EXPECT_TRUE(er.value().ok) << er.value().error_msg.c_str();
+            saw_eval_done = true;
+        }
+    }
+
+    EXPECT_TRUE(saw_stdout_before_done);
+    EXPECT_TRUE(saw_view_before_done);
+    EXPECT_TRUE(saw_eval_done);
+    EXPECT_DOUBLE_EQ(last_cmax, 8.0);
+
+    // 2. Coherent backpressure: disable Stop on Error, do NOT send ACKs during the loop.
+    {
+        SyncBreakpointsRequest sb;
+        sb.stop_on_error = false;
+        auto sbf = encode_sync_breakpoints_req(req_id++, sb);
+        ASSERT_TRUE(sbf.is_ok() && client.send(sbf.value()).is_ok());
+    }
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::PingReq), req_id).is_ok());
+    (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
+
+    EvalRequest bp_eval;
+    bp_eval.code = keel::String::from(
+        "for k = 9:20\n"
+        "    M(1, 1) = k;\n"
+        "    set(h, 'CData', M);\n"
+        "    drawnow;\n"
+        "    pause(0.02);\n"
+        "end\n"
+    );
+    auto bpf = encode_eval_req(req_id, bp_eval);
+    ASSERT_TRUE(bpf.is_ok() && client.send(bpf.value()).is_ok());
+    const keel::u32 bp_eval_id = req_id++;
+
+    keel::u64 list_gen_mid = 0u;
+    keel::u64 view_gen_mid = 0u;
+    keel::u32 mid_list_pushes = 0u;
+    keel::u32 mid_view_pushes = 0u;
+    keel::f64 final_cmax = -1.0;
+    bool bp_done = false;
+    const keel::u64 deadline2 = keel::monotonic_ns() + 10000000000ULL;
+    while (!bp_done && keel::monotonic_ns() < deadline2) {
+        auto rx = client.try_recv();
+        ASSERT_TRUE(rx.is_ok());
+        if (!rx.value().has_value()) {
+            keel::sleep_ms(2u);
+            continue;
+        }
+        const keel::ipc::Frame& fr = rx.value().value();
+        const IdeMsgType mt = static_cast<IdeMsgType>(fr.msg_type);
+        if (mt == IdeMsgType::FigureListResp && fr.request_id == 0u) {
+            auto fl = decode_figure_list_resp(fr.bytes());
+            ASSERT_TRUE(fl.is_ok());
+            list_gen_mid = fl.value().scene_generation;
+            ++mid_list_pushes;
+        } else if (mt == IdeMsgType::FigureViewResp && fr.request_id == 0u) {
+            auto vr = decode_figure_view_resp(fr.bytes());
+            ASSERT_TRUE(vr.is_ok());
+            view_gen_mid = vr.value().scene_generation;
+            ++mid_view_pushes;
+            if (vr.value().ok && !vr.value().axes.empty() && !vr.value().axes[0].series.empty()) {
+                final_cmax = vr.value().axes[0].series[0].c_max;
+            }
+        } else if (mt == IdeMsgType::EvalResp && fr.request_id == bp_eval_id) {
+            auto er = decode_eval_resp(fr.bytes());
+            ASSERT_TRUE(er.is_ok());
+            EXPECT_TRUE(er.value().ok) << er.value().error_msg.c_str();
+            bp_done = true;
+        }
+    }
+
+    EXPECT_TRUE(bp_done);
+    // Backpressure capped mid-eval pushes to <= 2 + 1 final guaranteed flush at eval end.
+    EXPECT_LE(mid_view_pushes, 3u);
+    // FigureListResp never outran FigureViewResp at the final coherent flush.
+    EXPECT_EQ(list_gen_mid, view_gen_mid);
+    EXPECT_GE(mid_list_pushes, 1u);
+    EXPECT_DOUBLE_EQ(final_cmax, 20.0);
+
+    // 3. No duplicate FigureListResp on consecutive push cycles & dead axes overrides pruned after clf.
+    {
+        ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::GetFigureListReq), req_id).is_ok());
+        auto fl_msg = waitForResponse(client, req_id++, IdeMsgType::FigureListResp);
+        auto fl_dec = decode_figure_list_resp(fl_msg.reply.bytes());
+        ASSERT_TRUE(fl_dec.is_ok() && !fl_dec.value().figures.empty());
+        const keel::i32 fid = fl_dec.value().figures[0u].node_id;
+
+        FigureViewRequest vreq;
+        vreq.fig_node_id = fid;
+        vreq.viewport_w_px = 800u;
+        vreq.viewport_h_px = 600u;
+        auto vf = encode_figure_view_req(req_id, vreq);
+        ASSERT_TRUE(vf.is_ok() && client.send(vf.value()).is_ok());
+        auto v_msg = waitForResponse(client, req_id++, IdeMsgType::FigureViewResp);
+        auto v_dec = decode_figure_view_resp(v_msg.reply.bytes());
+        ASSERT_TRUE(v_dec.is_ok() && !v_dec.value().axes.empty());
+        const keel::i32 old_ax = v_dec.value().axes[0u].node_id;
+
+        // Register a zoom override on old_ax.
+        WireAxesViewOverride ov;
+        ov.axes_node_id = old_ax;
+        ov.has_xlim = true;
+        ov.x_lo = 1.5;
+        ov.x_hi = 2.5;
+        vreq.overrides.push_back(ov);
+        auto vf2 = encode_figure_view_req(req_id, vreq);
+        ASSERT_TRUE(vf2.is_ok() && client.send(vf2.value()).is_ok());
+        (void)waitForResponse(client, req_id++, IdeMsgType::FigureViewResp);
+
+        // Run clf + re-plot -> stale old_ax override must be pruned and only one FigureListResp sent at eval end.
+        EvalRequest clf_ev;
+        clf_ev.code = keel::String::from("clf; plot(1:5, 1:5); drawnow;");
+        auto clf_f = encode_eval_req(req_id, clf_ev);
+        ASSERT_TRUE(clf_f.is_ok() && client.send(clf_f.value()).is_ok());
+        const keel::u32 clf_eval_id = req_id++;
+
+        keel::u32 list_pushes_for_gen = 0u;
+        keel::u64 last_gen = 0u;
+        bool clf_done = false;
+        const keel::u64 dl = keel::monotonic_ns() + 10000000000ULL;
+        while (!clf_done && keel::monotonic_ns() < dl) {
+            auto rx = client.try_recv();
+            ASSERT_TRUE(rx.is_ok());
+            if (!rx.value().has_value()) {
+                keel::sleep_ms(2u);
+                continue;
+            }
+            const keel::ipc::Frame& fr = rx.value().value();
+            const IdeMsgType mt = static_cast<IdeMsgType>(fr.msg_type);
+            if (mt == IdeMsgType::FigureListResp && fr.request_id == 0u) {
+                auto fl2 = decode_figure_list_resp(fr.bytes());
+                ASSERT_TRUE(fl2.is_ok());
+                if (fl2.value().scene_generation == last_gen) {
+                    ++list_pushes_for_gen;
+                } else {
+                    last_gen = fl2.value().scene_generation;
+                    list_pushes_for_gen = 1u;
+                }
+            } else if (mt == IdeMsgType::EvalResp && fr.request_id == clf_eval_id) {
+                clf_done = true;
+            }
+        }
+        EXPECT_TRUE(clf_done);
+        EXPECT_LE(list_pushes_for_gen, 1u);
+    }
+
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::ShutdownReq), req_id).is_ok());
+    (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
+    thr.value().join();
 }

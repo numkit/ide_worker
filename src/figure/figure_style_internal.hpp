@@ -13,7 +13,12 @@ namespace numkit::ide::worker_detail {
 
 struct FigureBaselineSnapshot {
     bool valid = false;
+    bool has_explicit_bg_color = false;
     Value bg_color_val{};
+    bool has_default_axes_color_order = false;
+    Value default_axes_color_order{};
+    bool has_default_polar_color_order = false;
+    Value default_polar_color_order{};
     bool super_title_visible = true;
 };
 
@@ -91,6 +96,7 @@ struct AxesBaselineSnapshot {
     Value fig_cmap{};
     keel::String colormap_name{};
     bool colormap_reversed = false;
+    bool has_explicit_color_order = false;
     Value color_order{};
     struct SavedProp {
         keel::String name{};
@@ -146,6 +152,7 @@ Value buildColormapValue256(keel::StringRef name, bool reversed, keel::Allocator
 keel::StringRef seriesColorPropForClass(gfx::ClassId cls) noexcept;
 bool isPaletteEligibleClass(gfx::ClassId cls) noexcept;
 void applyPaletteOverrideToAxes(gfx::GraphicsScene& scene, gfx::NodeId ax_id, const Value& new_order, keel::Allocator* mr);
+void recolorAutoSeriesToCurrentOrder(gfx::GraphicsScene& scene, gfx::NodeId ax_id, keel::ArrayRef<WireRgb> prev_order_rgb, keel::ArrayRef<AxesBaselineSnapshot::SeriesColorBaseline> skip_restored, keel::Allocator* mr);
 void restoreSeriesColorsBaseline(gfx::GraphicsScene& scene, const AxesBaselineSnapshot& b, keel::Allocator* mr);
 void captureSeriesColorBaselineForNode(const gfx::GraphicsScene& scene, gfx::NodeId cid, keel::Allocator* mr, keel::Array<AxesBaselineSnapshot::SeriesColorBaseline>& out_list);
 void collectAxesDataChildren(const gfx::GraphicsScene& scene, gfx::NodeId ax_id, keel::Array<gfx::NodeId>& out);

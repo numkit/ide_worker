@@ -211,6 +211,15 @@ FigureInteractResponse handleFigureInteract(
             }
             break;
         }
+        case FigureInteractKind::ActivateFigure: {
+            if (scene.hasNode(req.fig_node_id) && scene.classOf(req.fig_node_id) == gfx::ClassId::Figure) {
+                scene.setCurrentFigure(req.fig_node_id);
+            } else {
+                resp.ok = false;
+                resp.error_msg = keel::String::from("Figure not found");
+            }
+            break;
+        }
         }
     } catch (...) {
         resp.ok = false;

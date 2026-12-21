@@ -87,6 +87,13 @@ void IdeSession::Impl::handleOpenClientEndpoint(const keel::ipc::Frame& req, kee
                             handleSyncBreakpoints(frame);
                             continue;
                         }
+                        if (mt == IdeMsgType::FigureFrameAckReq) {
+                            const auto ack = decode_figure_frame_ack_req(frame.bytes());
+                            if (ack.is_ok()) {
+                                peer_ref->figure_acked_seq.store(ack.value(), keel::MemoryOrder::Release);
+                            }
+                            continue;
+                        }
                         keel::LockGuard<keel::Mutex> lock(hub->queue_mutex);
                         if (hub->stopping) {
                             break;
@@ -190,6 +197,13 @@ keel::i32 IdeSession::Impl::runBlocking(keel::ipc::IpcChannel& channel) {
             }
             if (mt == IdeMsgType::SyncBreakpointsReq) {
                 handleSyncBreakpoints(frame);
+                continue;
+            }
+            if (mt == IdeMsgType::FigureFrameAckReq) {
+                const auto ack = decode_figure_frame_ack_req(frame.bytes());
+                if (ack.is_ok()) {
+                    hub.primary_figure_acked_seq.store(ack.value(), keel::MemoryOrder::Release);
+                }
                 continue;
             }
 

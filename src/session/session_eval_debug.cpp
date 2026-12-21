@@ -145,6 +145,14 @@ void IdeSession::Impl::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcCha
         sendError(req.request_id, keel::as<keel::i32>(dec.error().code), "Malformed EvalReq", channel);
         return;
     }
+    struct ScopedEvalChannel {
+        keel::ipc::IpcChannel*& slot;
+        keel::ipc::IpcChannel* prev;
+        ScopedEvalChannel(keel::ipc::IpcChannel*& s, keel::ipc::IpcChannel& ch) noexcept
+            : slot(s), prev(s) { slot = &ch; }
+        ~ScopedEvalChannel() noexcept { slot = prev; }
+    } eval_ch_guard(activeEvalChannel_, channel);
+
     const EvalRequest& ereq = dec.value();
 
     EvalResponse resp;
@@ -232,6 +240,9 @@ void IdeSession::Impl::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcCha
         engine_.clearCancel();
         ExecStatus st = ExecStatus::Completed;
         {
+            worker_detail::ScopedDebugLiveContext dbg_live(
+                activeEvalChannel_, debugSession_, channel, req.request_id, !ereq.silent
+            );
             beginEvalTelemetryWindow();
             worker_detail::ScopedEvalRunning running_guard(evalRunning_);
             if (ereq.first_line > 1u || !ereq.context_code.empty()) {
@@ -275,7 +286,9 @@ void IdeSession::Impl::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcCha
             resp.ok = resp.error_msg.empty();
             stopDebugIfActive();
             pushWorkspaceSnap(0u, channel);
-            pushFigureListIfChanged(channel);
+            if (hasUnpushedFigureChanges()) {
+                pushWatchedFigureViews(channel, /*enforce_backpressure=*/false);
+            }
             endEvalTelemetryWindow(channel);
         }
         pushCwdIfChanged(prev_cwd.as_ref(), channel);
@@ -361,7 +374,9 @@ void IdeSession::Impl::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcCha
         if (ereq.emit_workspace_snap) {
             pushWorkspaceSnap(0u, channel);
         }
-        pushFigureListIfChanged(channel);
+        if (hasUnpushedFigureChanges()) {
+            pushWatchedFigureViews(channel, /*enforce_backpressure=*/false);
+        }
         pushCwdIfChanged(prev_cwd.as_ref(), channel);
         pushSearchPathIfChanged(prev_paths.as_ref(), channel);
     } catch (...) {

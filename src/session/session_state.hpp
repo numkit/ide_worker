@@ -93,6 +93,24 @@ struct ScopedEngineIoHooks {
     }
 };
 
+struct ScopedDebugLiveContext {
+    keel::ipc::IpcChannel*& active_slot;
+    keel::ipc::IpcChannel* prev_slot;
+    DebugSession& dbg;
+    bool stream_enabled;
+
+    ScopedDebugLiveContext(
+        keel::ipc::IpcChannel*& slot,
+        DebugSession& debug_session,
+        keel::ipc::IpcChannel& ch,
+        keel::u32 stream_req_id,
+        bool enable_live_stdout
+    );
+    ScopedDebugLiveContext(const ScopedDebugLiveContext&) = delete;
+    ScopedDebugLiveContext& operator=(const ScopedDebugLiveContext&) = delete;
+    ~ScopedDebugLiveContext() noexcept;
+};
+
 } // namespace worker_detail
 
 struct ClientPeer {
@@ -102,6 +120,9 @@ struct ClientPeer {
     bool thread_started = false;
     keel::Atomic<bool> done{false};
     keel::Atomic<bool> telemetry_subscribed{false};
+    keel::Atomic<keel::u64> figure_acked_seq{0u};
+    keel::u64 figure_sent_seq = 0u;
+    keel::u64 figure_pushed_list_gen = 0u;
 };
 
 struct MultiClientHub {
@@ -127,6 +148,9 @@ struct MultiClientHub {
     bool accept_started = false;
 
     keel::Atomic<bool> primary_telemetry_subscribed{false};
+    keel::Atomic<keel::u64> primary_figure_acked_seq{0u};
+    keel::u64 primary_figure_sent_seq = 0u;
+    keel::u64 primary_pushed_list_gen = 0u;
     keel::Mutex telemetry_mutex{};
     keel::CondVar telemetry_cv{};
     bool telemetry_active = false;
@@ -163,6 +187,15 @@ struct MultiClientHub {
     }
 };
 
+struct LiveFigureWatch {
+    keel::u64 client_id = 0u; // 0 = primary channel, >0 = ClientPeer::id
+    keel::i32 fig_node_id = -1;
+    keel::u32 viewport_w_px = 960u;
+    keel::u32 viewport_h_px = 640u;
+    keel::Array<WireAxesViewOverride> overrides{};
+    keel::u64 last_pushed_scene_gen = 0u;
+};
+
 struct IdeSession::Impl {
     StandardEngine engine_;
     DebugSession debugSession_;
@@ -173,6 +206,14 @@ struct IdeSession::Impl {
     keel::Atomic<bool> hasSyncedIdeBreakpoints_{false};
     keel::Atomic<bool> syncedStopOnError_{false};
     keel::u64 lastSceneGen_ = 0u;
+    keel::u64 lastFullPushNs_ = 0u;
+    keel::u64 lastLimitRatePushNs_ = 0u;
+    keel::usize lastPushedFigCount_ = 0u;
+    keel::i32 lastPushedCurFigId_ = -1;
+    keel::u64 lastPushedRaiseSerial_ = 0u;
+    keel::Array<LiveFigureWatch> figureWatches_{};
+    keel::ipc::IpcChannel* activeEvalChannel_ = nullptr;
+    bool inLiveQueueDrain_ = false;
     VarStatsScope workspaceStatsScope_ = VarStatsScope::Full;
     keel::Atomic<bool> evalRunning_{false};
     keel::u32 availCores_ = 1u;
@@ -240,6 +281,20 @@ struct IdeSession::Impl {
         bool broadcast_others = false
     );
     void pushFigureListIfChanged(keel::ipc::IpcChannel& channel);
+    [[nodiscard]] keel::u64 resolveClientId(const keel::ipc::IpcChannel& channel) const noexcept;
+    void recordFigureWatch(keel::u64 client_id, const FigureViewRequest& req, keel::u64 scene_gen);
+    void clearFigureWatchOverrides(keel::i32 fig_node_id, keel::i32 axes_node_id = -1) noexcept;
+    void pruneStaleFigureWatches(keel::ArrayRef<WireFigureSummary> figs);
+    [[nodiscard]] bool hasUnpushedFigureChanges() const noexcept;
+    void drainLiveQueueDuringEval(keel::ipc::IpcChannel& fallback_channel);
+    void flushLiveFiguresOnDrawnow(sys::DrawnowMode mode, bool allow_callbacks);
+    void pushWatchedFigureViews(
+        keel::ipc::IpcChannel& primary_or_single,
+        bool enforce_backpressure,
+        const FigureListResponse* prebuilt_list = nullptr,
+        bool structural_change = false
+    );
+    void onIdleSliceDuringEval();
 
     [[nodiscard]] static keel::u64 queryProcessRamBytes() noexcept;
     [[nodiscard]] bool hasAnyTelemetrySubscriber() const noexcept;

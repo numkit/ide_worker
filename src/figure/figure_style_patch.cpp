@@ -69,21 +69,54 @@ case 0u: { // ResetCategory
     const keel::u8 cat = req.patch_u8;
     FigureRegEntry& fe = getOrCreateFigureEntry(scene, fig_id);
     if (cat == 0u || cat == 6u) { // All / Theme
+        const bool was_custom_palette = fe.ui.has_custom_series_palette;
+        keel::Array<WireRgb> prev_palette_rgb;
+        if (was_custom_palette) {
+            const bool prev_dark = isDarkFigureColor(scene, fig_id, mr);
+            const WireRgb* prow = seriesPaletteData(fe.ui.series_palette, prev_dark);
+            prev_palette_rgb.reserve(7u);
+            for (keel::usize r = 0u; r < 7u; ++r) {
+                prev_palette_rgb.push_back(prow[r]);
+            }
+        }
         if (!fe.baseline.bg_color_val.isEmpty() && scene.hasProperty(fig_id, "Color")) {
             scene.setProperty(fig_id, "Color", fe.baseline.bg_color_val, mr);
+        }
+        if (fe.baseline.has_default_axes_color_order && !fe.baseline.default_axes_color_order.isEmpty()) {
+            scene.setProperty(fig_id, "DefaultAxesColorOrder", fe.baseline.default_axes_color_order, mr);
+        } else {
+            scene.setProperty(fig_id, "DefaultAxesColorOrder", Value::fromString("remove", mr), mr);
+        }
+        if (fe.baseline.has_default_polar_color_order && !fe.baseline.default_polar_color_order.isEmpty()) {
+            scene.setProperty(fig_id, "DefaultPolarAxesColorOrder", fe.baseline.default_polar_color_order, mr);
+        } else {
+            scene.setProperty(fig_id, "DefaultPolarAxesColorOrder", Value::fromString("remove", mr), mr);
         }
         fe.ui.canvas_theme = 0u;
         fe.ui.series_palette = 0u;
         fe.ui.has_custom_series_palette = false;
+        stampFigureUiState(scene, fe);
+        const Value def_ax_co = scene.getProperty(fig_id, "DefaultAxesColorOrder", mr);
+        const Value def_pax_co = scene.getProperty(fig_id, "DefaultPolarAxesColorOrder", mr);
         keel::Array<gfx::NodeId> all_ax;
         collectFigureTargetAxes(scene, fig_id, -1, all_ax);
         for (keel::usize i = 0u; i < all_ax.size(); ++i) {
             captureAxesBaselineIfNeeded(scene, fig_id, all_ax[i], mr);
             const auto& ab = getOrCreateAxesEntry(scene, fig_id, all_ax[i]).baseline;
-            if (!ab.color_order.isEmpty() && scene.hasProperty(all_ax[i], "ColorOrder")) {
-                scene.setProperty(all_ax[i], "ColorOrder", ab.color_order, mr);
+            if (scene.hasProperty(all_ax[i], "ColorOrder")) {
+                if (ab.has_explicit_color_order && !ab.color_order.isEmpty()) {
+                    scene.setProperty(all_ax[i], "ColorOrder", ab.color_order, mr);
+                } else {
+                    const Value& fallback_co = (scene.classOf(all_ax[i]) == gfx::ClassId::PolarAxes) ? def_pax_co : def_ax_co;
+                    if (!fallback_co.isEmpty()) {
+                        scene.setProperty(all_ax[i], "ColorOrder", fallback_co, mr);
+                    }
+                }
             }
             restoreSeriesColorsBaseline(scene, ab, mr);
+            if (was_custom_palette) {
+                recolorAutoSeriesToCurrentOrder(scene, all_ax[i], prev_palette_rgb.as_ref(), ab.series_colors.as_ref(), mr);
+            }
         }
     }
     if (cat == 0u || cat == 5u) { // All / Decoration
@@ -455,6 +488,8 @@ case 21u: { // SetCanvasTheme
     if (fe.ui.has_custom_series_palette && fe.ui.series_palette >= 3u) {
         const bool dark_bg = isDarkFigureColor(scene, fig_id, mr);
         const Value new_co = makePaletteColorOrder(fe.ui.series_palette, dark_bg, mr);
+        scene.setProperty(fig_id, "DefaultAxesColorOrder", new_co, mr);
+        scene.setProperty(fig_id, "DefaultPolarAxesColorOrder", new_co, mr);
         keel::Array<gfx::NodeId> all_ax;
         collectFigureTargetAxes(scene, fig_id, -1, all_ax);
         for (keel::usize i = 0u; i < all_ax.size(); ++i) {
@@ -462,6 +497,7 @@ case 21u: { // SetCanvasTheme
             applyPaletteOverrideToAxes(scene, all_ax[i], new_co, mr);
         }
     }
+    stampFigureUiState(scene, fe);
     break;
 }
 case 22u: { // SetSeriesPalette
@@ -470,12 +506,15 @@ case 22u: { // SetSeriesPalette
     fe.ui.has_custom_series_palette = true;
     const bool dark_bg = isDarkFigureColor(scene, fig_id, mr);
     const Value new_co = makePaletteColorOrder(req.patch_u8, dark_bg, mr);
+    scene.setProperty(fig_id, "DefaultAxesColorOrder", new_co, mr);
+    scene.setProperty(fig_id, "DefaultPolarAxesColorOrder", new_co, mr);
     keel::Array<gfx::NodeId> pal_targets;
     collectFigureTargetAxes(scene, fig_id, -1, pal_targets);
     for (keel::usize i = 0u; i < pal_targets.size(); ++i) {
         captureAxesBaselineIfNeeded(scene, fig_id, pal_targets[i], mr);
         applyPaletteOverrideToAxes(scene, pal_targets[i], new_co, mr);
     }
+    stampFigureUiState(scene, fe);
     break;
 }
 case 23u: { // SetColormap

@@ -143,7 +143,11 @@ void IdeSession::Impl::finishDebugTransition(
     }
 
     pushWorkspaceSnap(0u, channel);
-    pushFigureListIfChanged(channel);
+    if (hasUnpushedFigureChanges()) {
+        pushWatchedFigureViews(channel, /*enforce_backpressure=*/false);
+    } else {
+        pushFigureListIfChanged(channel);
+    }
     endEvalTelemetryWindow(channel);
 
     if (emit_resp) {
@@ -192,6 +196,9 @@ void IdeSession::Impl::handleDebugStart(const keel::ipc::Frame& req, keel::ipc::
     engine_.clearCancel();
     ExecStatus st = ExecStatus::Completed;
     {
+        worker_detail::ScopedDebugLiveContext dbg_live(
+            activeEvalChannel_, debugSession_, channel, 0u, /*enable_live_stdout=*/true
+        );
         beginEvalTelemetryWindow();
         worker_detail::ScopedEvalRunning running_guard(evalRunning_);
         if (dreq.first_line > 1u || !dreq.context_code.empty()) {
@@ -269,6 +276,9 @@ void IdeSession::Impl::handleDebugStep(const keel::ipc::Frame& req, keel::ipc::I
     engine_.clearCancel();
     ExecStatus st = ExecStatus::Completed;
     {
+        worker_detail::ScopedDebugLiveContext dbg_live(
+            activeEvalChannel_, debugSession_, channel, 0u, /*enable_live_stdout=*/true
+        );
         beginEvalTelemetryWindow();
         worker_detail::ScopedEvalRunning running_guard(evalRunning_);
         st = debugSession_.resume(worker_detail::toEngineDebugAction(sreq.action));

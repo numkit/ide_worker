@@ -162,6 +162,9 @@ FigureListResponse buildFigureListResponse(const StandardEngine& engine) {
     FigureListResponse resp;
     resp.scene_generation = scene.generation() + ui_gen;
     resp.current_figure_id = scene.currentFigureId();
+    resp.figure_raise_serial = scene.figureRaiseSerial();
+    resp.raised_figure_id = scene.lastRaisedFigureId();
+    resp.raised_force_show = scene.lastRaisedForceShow();
 
     if (!scene.hasNode(scene.rootId())) return resp;
 

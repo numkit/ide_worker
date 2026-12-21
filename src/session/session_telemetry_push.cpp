@@ -1,5 +1,6 @@
 #include "session/session_state.hpp"
 
+#include "figure/figure_internal.hpp"
 #include "figure/figure_service.hpp"
 #include "format/value_format.hpp"
 #include "workspace/var_service.hpp"
@@ -9,6 +10,7 @@
 #include <keel/process.h>
 #include <keel/sysinfo.h>
 #include <keel/time.h>
+#include <numkit/graphics/graphics_scene.hpp>
 
 namespace numkit::ide {
 
@@ -109,14 +111,32 @@ void IdeSession::Impl::pushFigureList(
     keel::ipc::IpcChannel& channel,
     bool broadcast_others
 ) {
+    worker_detail::reconcileFigureStylesAfterEngineMutation(numkit::gfx::scene(engine_), engine_.allocator());
     const FigureListResponse list = buildFigureListResponse(engine_);
     lastSceneGen_ = list.scene_generation;
+    lastPushedFigCount_ = list.figures.size();
+    lastPushedCurFigId_ = list.current_figure_id;
+    lastPushedRaiseSerial_ = list.figure_raise_serial;
+
+    auto markPushedGen = [&](keel::ipc::IpcChannel* target_ch, bool all_peers) {
+        if (!activeHub_) return;
+        if (all_peers || target_ch == activeHub_->primary) {
+            activeHub_->primary_pushed_list_gen = list.scene_generation;
+        }
+        keel::LockGuard<keel::Mutex> lock(activeHub_->clients_mutex);
+        for (keel::usize i = 0u; i < activeHub_->peers.size(); ++i) {
+            if (all_peers || &activeHub_->peers[i]->channel == target_ch) {
+                activeHub_->peers[i]->figure_pushed_list_gen = list.scene_generation;
+            }
+        }
+    };
 
     if (req_id == 0u) {
         auto f = encode_figure_list_resp(0u, list);
         if (f.is_ok()) {
             if (activeHub_) {
                 broadcastFrame(f.value(), nullptr);
+                markPushedGen(nullptr, true);
             } else {
                 keel::discard(channel.send(f.value()));
             }
@@ -127,11 +147,13 @@ void IdeSession::Impl::pushFigureList(
     auto f = encode_figure_list_resp(req_id, list);
     if (f.is_ok()) {
         keel::discard(channel.send(f.value()));
+        markPushedGen(&channel, false);
     }
     if (broadcast_others && activeHub_) {
         auto bf = encode_figure_list_resp(0u, list);
         if (bf.is_ok()) {
             broadcastFrame(bf.value(), &channel);
+            markPushedGen(nullptr, true);
         }
     }
 }

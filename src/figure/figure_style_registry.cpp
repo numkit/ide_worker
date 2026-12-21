@@ -329,6 +329,48 @@ void applyPaletteOverrideToAxes(
     }
 }
 
+void recolorAutoSeriesToCurrentOrder(
+    gfx::GraphicsScene& scene,
+    gfx::NodeId ax_id,
+    keel::ArrayRef<WireRgb> prev_order_rgb,
+    keel::ArrayRef<AxesBaselineSnapshot::SeriesColorBaseline> skip_restored,
+    keel::Allocator* mr
+) {
+    if (!scene.hasNode(ax_id) || prev_order_rgb.empty() || !scene.hasProperty(ax_id, "ColorOrder")) return;
+    const keel::Array<WireRgb> cur_rgb = extractColorOrderRgb(scene.getProperty(ax_id, "ColorOrder", mr), mr);
+    if (cur_rgb.empty()) return;
+
+    const keel::ArrayRef<gfx::NodeId> children = scene.childIds(ax_id);
+    for (keel::usize i = 0u; i < children.size(); ++i) {
+        const gfx::NodeId cid = children[i];
+        if (!scene.hasNode(cid)) continue;
+        const gfx::ClassId ch_cls = scene.classOf(cid);
+        if (!isPaletteEligibleClass(ch_cls)) continue;
+        bool was_restored = false;
+        for (keel::usize s = 0u; s < skip_restored.size(); ++s) {
+            if (skip_restored[s].node_id == cid) {
+                was_restored = true;
+                break;
+            }
+        }
+        if (was_restored) continue;
+        const keel::i32 sidx = extractSeriesIndex1Based(scene, cid, mr);
+        if (sidx < 1 || !checkSeriesColorMatchesOrder(scene, cid, ch_cls, prev_order_rgb, sidx, mr)) continue;
+
+        const WireRgb nc = cur_rgb[keel::as<keel::usize>(sidx - 1) % cur_rgb.size()];
+        const Value col_v = makeRgbRow(
+            keel::as<keel::f64>(nc.r) / 255.0,
+            keel::as<keel::f64>(nc.g) / 255.0,
+            keel::as<keel::f64>(nc.b) / 255.0,
+            mr
+        );
+        const keel::StringRef prop = seriesColorPropForClass(ch_cls);
+        if (scene.hasProperty(cid, prop)) {
+            scene.setProperty(cid, prop, col_v, mr);
+        }
+    }
+}
+
 void restoreSeriesColorsBaseline(
     gfx::GraphicsScene& scene,
     const AxesBaselineSnapshot& b,
@@ -473,10 +515,6 @@ void reconcileFigureStylesAfterEngineMutation(const gfx::GraphicsScene& scene, k
         auto& pre_ar = axesReg();
         for (keel::usize i = 0u; i < pre_ar.size(); ++i) {
             if (pre_ar[i].scene == &scene && !scene.hasNode(pre_ar[i].ax_id)) {
-                if (FigureRegEntry* fe = findFigureEntry(scene, pre_ar[i].fig_id)) {
-                    fe->ui.has_custom_series_palette = false;
-                    fe->ui.series_palette = 0u;
-                }
                 changed = true;
             }
         }
@@ -510,10 +548,6 @@ void reconcileFigureStylesAfterEngineMutation(const gfx::GraphicsScene& scene, k
         if (replaced_or_cleared) {
             ae.baseline = AxesBaselineSnapshot{};
             ae.ui = AxesUiMeta{};
-            if (FigureRegEntry* fe = findFigureEntry(scene, ae.fig_id)) {
-                fe->ui.has_custom_series_palette = false;
-                fe->ui.series_palette = 0u;
-            }
             stampAxesUiState(scene, ae, mr);
             changed = true;
         } else if (ae.last_ui_ax_version != scene.nodeVersion(ae.ax_id) ||
@@ -534,15 +568,50 @@ void reconcileFigureStylesAfterEngineMutation(const gfx::GraphicsScene& scene, k
         FigureRegEntry& fe = fr[i];
         if (fe.scene != &scene || !scene.hasNode(fe.fig_id)) continue;
         if (fe.last_ui_fig_version != 0u && scene.nodeVersion(fe.fig_id) != fe.last_ui_fig_version) {
-            if (fe.ui.canvas_theme != 0u && scene.hasProperty(fe.fig_id, "Color")) {
-                WireRgb bg{255u, 255u, 255u};
-                if (extractWireRgb(scene.getProperty(fe.fig_id, "Color", mr), bg)) {
-                    const bool expect_dark = (fe.ui.canvas_theme == 2u) || (fe.ui.canvas_theme == 3u && fe.ui.ide_is_dark);
-                    const WireRgb exp = expect_dark ? WireRgb(20u, 24u, 32u) : WireRgb(255u, 255u, 255u);
-                    if (bg.r != exp.r || bg.g != exp.g || bg.b != exp.b) {
-                        fe.ui.canvas_theme = 0u;
+            if (fe.ui.canvas_theme != 0u) {
+                const Value* exp_color = scene.peekExplicitProperty(fe.fig_id, "Color");
+                if (exp_color == nullptr) {
+                    fe.ui.canvas_theme = 0u;
+                    fe.baseline.has_explicit_bg_color = false;
+                    if (scene.hasProperty(fe.fig_id, "Color")) {
                         fe.baseline.bg_color_val = scene.getProperty(fe.fig_id, "Color", mr);
                     }
+                } else {
+                    WireRgb bg{255u, 255u, 255u};
+                    if (extractWireRgb(*exp_color, bg)) {
+                        const bool expect_dark = (fe.ui.canvas_theme == 2u) || (fe.ui.canvas_theme == 3u && fe.ui.ide_is_dark);
+                        const WireRgb exp = expect_dark ? WireRgb(20u, 24u, 32u) : WireRgb(255u, 255u, 255u);
+                        if (bg.r != exp.r || bg.g != exp.g || bg.b != exp.b) {
+                            fe.ui.canvas_theme = 0u;
+                            fe.baseline.has_explicit_bg_color = true;
+                            fe.baseline.bg_color_val = *exp_color;
+                        }
+                    }
+                }
+            }
+            if (fe.ui.has_custom_series_palette) {
+                const Value* cur_def_co = scene.peekDefaultProperty(fe.fig_id, "DefaultAxesColorOrder");
+                bool matches_palette = false;
+                if (cur_def_co != nullptr && !cur_def_co->isEmpty()) {
+                    const keel::Array<WireRgb> cur_rgb = extractColorOrderRgb(*cur_def_co, mr);
+                    const WireRgb* exp_rows = seriesPaletteData(fe.ui.series_palette, isDarkFigureColor(scene, fe.fig_id, mr));
+                    if (cur_rgb.size() == 7u) {
+                        matches_palette = true;
+                        for (keel::usize r = 0u; r < 7u; ++r) {
+                            if (chanDiff(cur_rgb[r].r, exp_rows[r].r) > 2 ||
+                                chanDiff(cur_rgb[r].g, exp_rows[r].g) > 2 ||
+                                chanDiff(cur_rgb[r].b, exp_rows[r].b) > 2) {
+                                matches_palette = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!matches_palette) {
+                    fe.ui.has_custom_series_palette = false;
+                    fe.ui.series_palette = 0u;
+                    fe.baseline.has_default_axes_color_order = (cur_def_co != nullptr && !cur_def_co->isEmpty());
+                    fe.baseline.default_axes_color_order = fe.baseline.has_default_axes_color_order ? *cur_def_co : Value();
                 }
             }
             if (const gfx::NodeId ft = scene.decorationId(fe.fig_id, gfx::DecorationSlot::Title); ft != gfx::kInvalidNodeId) {

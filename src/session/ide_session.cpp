@@ -24,6 +24,12 @@ IdeSession::Impl::Impl()
     GraphicsLibrary::install(engine_);
     lastSceneGen_ = currentSceneGeneration(engine_);
     refreshResolverSnapshot();
+    engine_.setDrawnowHook([this](sys::DrawnowMode mode, bool allow_cb) {
+        flushLiveFiguresOnDrawnow(mode, allow_cb);
+    });
+    engine_.setIdleSliceHook([this]() {
+        onIdleSliceDuringEval();
+    });
 }
 
 IdeSession::Impl::~Impl() {
@@ -191,6 +197,7 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
     }
     case IdeMsgType::ResetWorkspaceReq: {
         stopDebugIfActive();
+        figureWatches_.clear();
         const auto prev_paths = snapshotEngineSearchPath();
         keel::discard(engine_.evalSafe("clear all"));
         refreshResolverSnapshot();
@@ -490,6 +497,7 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
             return true;
         }
         const FigureViewResponse resp = buildFigureViewResponse(engine_, dec.value());
+        recordFigureWatch(resolveClientId(channel), dec.value(), resp.scene_generation);
         auto f = encode_figure_view_resp(req.request_id, resp);
         if (f.is_ok()) {
             keel::discard(channel.send(f.value()));
@@ -515,7 +523,18 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
             sendError(req.request_id, keel::as<keel::i32>(dec.error().code), "Malformed FigureInteractReq", channel);
             return true;
         }
-        const FigureInteractResponse resp = handleFigureInteract(engine_, dec.value());
+        const FigureInteractRequest& ireq = dec.value();
+        const bool clears_ov =
+            ireq.kind == FigureInteractKind::ResetView ||
+            ireq.kind == FigureInteractKind::ClearFigure ||
+            ireq.kind == FigureInteractKind::CloseFigure ||
+            (ireq.kind == FigureInteractKind::ApplyStylePatch &&
+             (ireq.patch_op == 0u || ireq.patch_op == 1u || ireq.patch_op == 2u ||
+              ireq.patch_op == 5u || ireq.patch_op == 6u || ireq.patch_op == 7u));
+        if (clears_ov) {
+            clearFigureWatchOverrides(ireq.fig_node_id, ireq.axes_node_id);
+        }
+        const FigureInteractResponse resp = handleFigureInteract(engine_, ireq);
         pushFigureListIfChanged(channel);
         auto f = encode_figure_interact_resp(req.request_id, resp);
         if (f.is_ok()) {

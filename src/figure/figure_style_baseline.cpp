@@ -201,7 +201,22 @@ void captureFigureBaselineIfNeeded(
     if (fe.baseline.valid) return;
     fe.baseline.valid = true;
     if (scene.hasProperty(fig_id, "Color")) {
+        fe.baseline.has_explicit_bg_color = (scene.peekExplicitProperty(fig_id, "Color") != nullptr);
         fe.baseline.bg_color_val = scene.getProperty(fig_id, "Color", mr);
+    }
+    if (const Value* dco = scene.peekDefaultProperty(fig_id, "DefaultAxesColorOrder"); dco != nullptr && !dco->isEmpty()) {
+        fe.baseline.has_default_axes_color_order = true;
+        fe.baseline.default_axes_color_order = *dco;
+    } else {
+        fe.baseline.has_default_axes_color_order = false;
+        fe.baseline.default_axes_color_order = Value();
+    }
+    if (const Value* dpco = scene.peekDefaultProperty(fig_id, "DefaultPolarAxesColorOrder"); dpco != nullptr && !dpco->isEmpty()) {
+        fe.baseline.has_default_polar_color_order = true;
+        fe.baseline.default_polar_color_order = *dpco;
+    } else {
+        fe.baseline.has_default_polar_color_order = false;
+        fe.baseline.default_polar_color_order = Value();
     }
     fe.baseline.super_title_visible = true;
     if (const gfx::NodeId ftitle = scene.decorationId(fig_id, gfx::DecorationSlot::Title); ftitle != gfx::kInvalidNodeId) {
@@ -259,7 +274,9 @@ void captureAxesBaselineIfNeeded(
         b.rlim = scene.hasProperty(ax_id, "RLim") ? scene.getProperty(ax_id, "RLim", mr) : Value();
         b.clim_mode = propStr(scene, ax_id, "CLimMode", mr);
         b.clim = scene.hasProperty(ax_id, "CLim") ? scene.getProperty(ax_id, "CLim", mr) : Value();
-        b.color_order = scene.hasProperty(ax_id, "ColorOrder") ? scene.getProperty(ax_id, "ColorOrder", mr) : Value();
+        const Value* eco = scene.peekExplicitProperty(ax_id, "ColorOrder");
+        b.has_explicit_color_order = (eco != nullptr && !eco->isEmpty());
+        b.color_order = b.has_explicit_color_order ? *eco : Value();
     } else if (cls == gfx::ClassId::Axes) {
         b.visible = !eqNoCase(propStr(scene, ax_id, "Visible", mr).as_ref(), "off");
         b.box_on = !eqNoCase(propStr(scene, ax_id, "Box", mr).as_ref(), "off");
@@ -322,7 +339,9 @@ void captureAxesBaselineIfNeeded(
             }
         }
         ae.ui.has_3d_content = b.has_3d_content;
-        b.color_order = scene.hasProperty(ax_id, "ColorOrder") ? scene.getProperty(ax_id, "ColorOrder", mr) : Value();
+        const Value* eco = scene.peekExplicitProperty(ax_id, "ColorOrder");
+        b.has_explicit_color_order = (eco != nullptr && !eco->isEmpty());
+        b.color_order = b.has_explicit_color_order ? *eco : Value();
     }
 
     if (const gfx::NodeId tid = scene.decorationId(ax_id, gfx::DecorationSlot::Title); tid != gfx::kInvalidNodeId) {

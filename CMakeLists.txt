@@ -101,6 +101,7 @@ add_library(numkit_ide_worker STATIC
     src/session/session_debug.cpp
     src/session/session_eval_debug.cpp
     src/session/session_hub_runner.cpp
+    src/session/session_live_figures.cpp
     src/session/session_telemetry_push.cpp
     src/format/value_preview.cpp
     src/format/value_stats.cpp
