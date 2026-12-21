@@ -37,6 +37,39 @@ inline void sendClearScreenEvent(keel::u32 eval_request_id, keel::ipc::IpcChanne
     }
 }
 
+template <typename ErrResp>
+void fillDebugSessionError(const DebugSession& dbg, ErrResp& out) {
+    out.error_line = dbg.errorLine();
+    out.error_col = dbg.errorCol();
+    out.error_id = dbg.errorId().clone();
+    out.error_msg = dbg.errorMessage().clone();
+    out.error_file = dbg.errorFile().clone();
+    out.error_context = dbg.errorContext().clone();
+    const auto& st = dbg.errorStack();
+    out.error_stack.clear();
+    out.error_stack.reserve(st.size());
+    for (keel::usize i = 0u; i < st.size(); ++i) {
+        WireStackFrame wf;
+        wf.file = st[i].file.clone();
+        wf.function_name = st[i].functionName.clone();
+        wf.line = st[i].line;
+        wf.col = st[i].col;
+        out.error_stack.push_back(keel::move(wf));
+    }
+}
+
+struct ScopedEvalRunning {
+    keel::Atomic<bool>& flag;
+    explicit ScopedEvalRunning(keel::Atomic<bool>& f) noexcept : flag(f) {
+        flag.store(true, keel::MemoryOrder::Release);
+    }
+    ScopedEvalRunning(const ScopedEvalRunning&) = delete;
+    ScopedEvalRunning& operator=(const ScopedEvalRunning&) = delete;
+    ~ScopedEvalRunning() noexcept {
+        flag.store(false, keel::MemoryOrder::Release);
+    }
+};
+
 struct ScopedEngineIoHooks {
     Engine& engine;
     Engine::OutputFunc prev_out;

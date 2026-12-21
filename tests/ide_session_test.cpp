@@ -2265,6 +2265,35 @@ TEST(IdeSessionTest, ResolveSymbolDefinitionAndNonBlockingLookup)
             ASSERT_TRUE(dec_fr.is_ok());
             EXPECT_EQ(dec_fr.value().kind, DefinitionTargetKind::Location);
             EXPECT_TRUE(keel::fs_same_file(dec_fr.value().target_file.as_ref(), fresh_fn.as_ref()));
+
+            // Also verify settled non-racy cache invalidates when a nested subfolder is created
+            // (root directory mtime stays unchanged while child directory mtime advances).
+            keel::sleep_ms(65u);
+            ASSERT_TRUE(client.send(encode_resolve_definition_req(req_id, warm_req).value()).is_ok());
+            keel::discard(waitForResponse(client, req_id++, IdeMsgType::ResolveDefinitionResp));
+
+            const keel::String nested_dir = keel::path_normalize(keel::path_join(proc_dir.as_ref(), "nested_created"));
+            ASSERT_TRUE(keel::fs_create_dirs(nested_dir.as_ref()).is_ok());
+            const keel::String nested_fn = keel::path_normalize(keel::path_join(nested_dir.as_ref(), "nested_fresh_helper.m"));
+            ASSERT_TRUE(keel::fs_write_text(nested_fn.as_ref(),
+                "function z = nested_fresh_helper(x)\n"
+                "    z = x + 9;\n"
+                "end\n"
+            ).is_ok());
+
+            ResolveDefinitionRequest nreq;
+            nreq.code = keel::String::from("z = nested_fresh_helper(2);\n");
+            nreq.script_file = sim_cfg_path.clone();
+            nreq.script_dir = ext_proj.clone();
+            nreq.symbol = keel::String::from("nested_fresh_helper");
+            nreq.line = 1u;
+            nreq.col = 6u;
+            ASSERT_TRUE(client.send(encode_resolve_definition_req(req_id, nreq).value()).is_ok());
+            auto msg_nf = waitForResponse(client, req_id++, IdeMsgType::ResolveDefinitionResp);
+            auto dec_nf = decode_resolve_definition_resp(msg_nf.reply.bytes());
+            ASSERT_TRUE(dec_nf.is_ok());
+            EXPECT_EQ(dec_nf.value().kind, DefinitionTargetKind::Location);
+            EXPECT_TRUE(keel::fs_same_file(dec_nf.value().target_file.as_ref(), nested_fn.as_ref()));
         }
 
         // 12g. Debugger-paused EvalReq calling `addpath(...)` pushes SearchPathResp and refreshes resolver snapshot

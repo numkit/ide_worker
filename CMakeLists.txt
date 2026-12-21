@@ -68,7 +68,7 @@ if(NOT TARGET keel::ipc)
     FetchContent_Declare(
         keel_ipc
         GIT_REPOSITORY https://github.com/keelcpp/ipc.git
-        GIT_TAG        e68e48d50f91df2eaf151002b10cfc5642dd847f
+        GIT_TAG        a60d870e83b1b213caf1937e3b26f61b34c2041a
     )
     FetchContent_MakeAvailable(keel_ipc)
 endif()
@@ -98,18 +98,29 @@ endif()
 
 add_library(numkit_ide_worker STATIC
     src/session/ide_session.cpp
+    src/session/session_debug.cpp
     src/session/session_eval_debug.cpp
     src/session/session_hub_runner.cpp
+    src/session/session_telemetry_push.cpp
     src/format/value_preview.cpp
     src/format/value_stats.cpp
+    src/workspace/symbol_ast_bindings.cpp
+    src/workspace/symbol_class_landing.cpp
     src/workspace/symbol_definition.cpp
+    src/workspace/symbol_genpath_snapshot.cpp
+    src/workspace/symbol_static_paths.cpp
     src/workspace/var_mutation.cpp
     src/workspace/var_inspect_tile.cpp
     src/figure/figure_decimate_1d.cpp
     src/figure/figure_decimate_2d.cpp
-    src/figure/figure_project_axes.cpp
-    src/figure/figure_project_series.cpp
+    src/figure/figure_hit_test.cpp
     src/figure/figure_interact_export.cpp
+    src/figure/figure_project_axes.cpp
+    src/figure/figure_project_scene.cpp
+    src/figure/figure_project_series.cpp
+    src/figure/figure_style_baseline.cpp
+    src/figure/figure_style_patch.cpp
+    src/figure/figure_style_registry.cpp
 )
 add_library(numkit::ide_worker ALIAS numkit_ide_worker)
 
