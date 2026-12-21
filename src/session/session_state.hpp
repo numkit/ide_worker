@@ -137,6 +137,8 @@ struct IdeSession::Impl {
     keel::String debugScriptDir_{};
     keel::String debugScriptFile_{};
     bool debugOriginPushed_ = false;
+    keel::Atomic<bool> hasSyncedIdeBreakpoints_{false};
+    keel::Atomic<bool> syncedStopOnError_{false};
     keel::u64 lastSceneGen_ = 0u;
     VarStatsScope workspaceStatsScope_ = VarStatsScope::Full;
     keel::Atomic<bool> evalRunning_{false};
@@ -173,16 +175,23 @@ struct IdeSession::Impl {
     bool processFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel);
     keel::i32 runBlocking(keel::ipc::IpcChannel& channel);
 
+    void applyWireBreakpoints(
+        keel::ArrayRef<WireBreakpoint> file_bps,
+        keel::ArrayRef<keel::u16> legacy_bps,
+        bool force_replace_file_bps = false
+    );
+    void handleSyncBreakpoints(const keel::ipc::Frame& req);
     void handleEval(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel, bool preCancelled);
-    void handleDebugStart(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel);
-    void handleDebugStep(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel);
+    void handleDebugStart(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel, bool preCancelled = false);
+    void handleDebugStep(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel, bool preCancelled = false);
     void handleDebugSelectFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel);
     void handleOpenClientEndpoint(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel);
     void finishDebugTransition(
         keel::u32 req_id,
         ExecStatus status,
         bool emit_resp,
-        keel::ipc::IpcChannel& channel
+        keel::ipc::IpcChannel& channel,
+        bool was_cancelled = false
     );
     void stopDebugIfActive();
     void broadcastFrame(const keel::ipc::Frame& frame, keel::ipc::IpcChannel* exclude = nullptr);

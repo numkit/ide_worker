@@ -83,6 +83,10 @@ void IdeSession::Impl::handleOpenClientEndpoint(const keel::ipc::Frame& req, kee
                             handleSetTelemetry(frame, peer_ref->channel, peer_ref.get());
                             continue;
                         }
+                        if (mt == IdeMsgType::SyncBreakpointsReq) {
+                            handleSyncBreakpoints(frame);
+                            continue;
+                        }
                         keel::LockGuard<keel::Mutex> lock(hub->queue_mutex);
                         if (hub->stopping) {
                             break;
@@ -155,8 +159,13 @@ keel::i32 IdeSession::Impl::runBlocking(keel::ipc::IpcChannel& channel) {
                     engine_.requestCancel();
                 }
                 for (keel::usize i = 0u; i < hub.queue.size(); ++i) {
-                    if (hub.queue[i].peer == nullptr &&
-                        static_cast<IdeMsgType>(hub.queue[i].frame.msg_type) == IdeMsgType::EvalReq) {
+                    if (hub.queue[i].peer != nullptr) {
+                        continue;
+                    }
+                    const IdeMsgType qmt = static_cast<IdeMsgType>(hub.queue[i].frame.msg_type);
+                    if (qmt == IdeMsgType::EvalReq
+                        || qmt == IdeMsgType::DebugStartReq
+                        || qmt == IdeMsgType::DebugStepReq) {
                         hub.queue[i].cancelled = true;
                     }
                 }
@@ -177,6 +186,10 @@ keel::i32 IdeSession::Impl::runBlocking(keel::ipc::IpcChannel& channel) {
             }
             if (mt == IdeMsgType::SetTelemetryReq) {
                 handleSetTelemetry(frame, channel, nullptr);
+                continue;
+            }
+            if (mt == IdeMsgType::SyncBreakpointsReq) {
+                handleSyncBreakpoints(frame);
                 continue;
             }
 
@@ -340,6 +353,10 @@ keel::i32 IdeSession::Impl::runBlocking(keel::ipc::IpcChannel& channel) {
         try {
             if (msg_type == IdeMsgType::EvalReq) {
                 handleEval(item.frame, target_ch, item.cancelled);
+            } else if (msg_type == IdeMsgType::DebugStartReq) {
+                handleDebugStart(item.frame, target_ch, item.cancelled);
+            } else if (msg_type == IdeMsgType::DebugStepReq) {
+                handleDebugStep(item.frame, target_ch, item.cancelled);
             } else {
                 const bool keep_running = processFrame(item.frame, target_ch);
                 if (!keep_running && item.peer == nullptr) {

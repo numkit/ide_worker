@@ -7,6 +7,7 @@
 
 #include <keel/exception.h>
 #include <keel/format.h>
+#include <keel/fs.h>
 #include <keel/math.h>
 #include <numkit/graphics/graphics_scene.hpp>
 #include <numkit/graphics/library.hpp>
@@ -17,13 +18,157 @@ namespace {
 
 struct ScopedEvalRunning {
     keel::Atomic<bool>& flag;
-    explicit ScopedEvalRunning(keel::Atomic<bool>& f) noexcept : flag(f) {}
+    explicit ScopedEvalRunning(keel::Atomic<bool>& f) noexcept : flag(f) {
+        flag.store(true, keel::MemoryOrder::Release);
+    }
     ScopedEvalRunning(const ScopedEvalRunning&) = delete;
     ScopedEvalRunning& operator=(const ScopedEvalRunning&) = delete;
     ~ScopedEvalRunning() noexcept {
         flag.store(false, keel::MemoryOrder::Release);
     }
 };
+
+template <typename ErrResp>
+void fillDebugSessionError(const DebugSession& dbg, ErrResp& out) {
+    out.error_line = dbg.errorLine();
+    out.error_col = dbg.errorCol();
+    out.error_id = dbg.errorId().clone();
+    out.error_msg = dbg.errorMessage().clone();
+    out.error_file = dbg.errorFile().clone();
+    out.error_context = dbg.errorContext().clone();
+    const auto& st = dbg.errorStack();
+    out.error_stack.clear();
+    out.error_stack.reserve(st.size());
+    for (keel::usize i = 0u; i < st.size(); ++i) {
+        WireStackFrame wf;
+        wf.file = st[i].file.clone();
+        wf.function_name = st[i].functionName.clone();
+        wf.line = st[i].line;
+        wf.col = st[i].col;
+        out.error_stack.push_back(keel::move(wf));
+    }
+}
+
+bool isSimpleScriptIdentifier(keel::StringRef s) noexcept {
+    if (s.empty()) {
+        return false;
+    }
+    const char c0 = s[0u];
+    const bool valid_start = (c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_';
+    if (!valid_start) {
+        return false;
+    }
+    for (keel::usize i = 1u; i < s.size(); ++i) {
+        const char c = s[i];
+        const bool valid = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                           || (c >= '0' && c <= '9') || c == '_';
+        if (!valid) {
+            return false;
+        }
+    }
+    return s != "true" && s != "false" && s != "end" && s != "return";
+}
+
+bool isFunctionOrClassFile(keel::StringRef src) noexcept {
+    keel::usize pos = 0u;
+    if (src.size() >= 3u
+        && keel::as<keel::u8>(src[0u]) == 0xEFu
+        && keel::as<keel::u8>(src[1u]) == 0xBBu
+        && keel::as<keel::u8>(src[2u]) == 0xBFu) {
+        pos = 3u;
+    }
+    while (pos < src.size()) {
+        const keel::usize nl = src.find('\n', pos);
+        const keel::usize end = (nl == keel::kInvalidIndex) ? src.size() : nl;
+        keel::StringRef line = src.substr(pos, end - pos);
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1u);
+        }
+        const keel::StringRef trimmed = line.trim();
+        if (!trimmed.empty() && trimmed[0u] != '%') {
+            if (trimmed.starts_with("function") && trimmed.size() > 8u) {
+                const char n = trimmed[8u];
+                if (n == ' ' || n == '\t' || n == '[' || n == '(') {
+                    return true;
+                }
+            }
+            if (trimmed.starts_with("classdef") && trimmed.size() > 8u) {
+                const char n = trimmed[8u];
+                if (n == ' ' || n == '\t' || n == '(') {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (nl == keel::kInvalidIndex) {
+            break;
+        }
+        pos = nl + 1u;
+    }
+    return false;
+}
+
+bool tryResolveTopLevelScriptCommand(
+    Engine& engine,
+    keel::ArrayRef<keel::String> search_paths,
+    keel::StringRef raw_code,
+    keel::String& out_code,
+    keel::String& out_dir,
+    keel::String& out_file
+) {
+    keel::StringRef cmd = raw_code.trim();
+    while (!cmd.empty() && (cmd.back() == ';' || cmd.back() == ' ' || cmd.back() == '\t'
+                            || cmd.back() == '\r' || cmd.back() == '\n')) {
+        cmd.remove_suffix(1u);
+    }
+    if (!isSimpleScriptIdentifier(cmd)) {
+        return false;
+    }
+    if (engine.getVariable(cmd) != nullptr) {
+        return false;
+    }
+
+    const keel::String fname = keel::format("{}.m", cmd);
+    keel::String candidate;
+    if (!engine.cwd().empty()) {
+        keel::String p = keel::path_join(engine.cwd(), fname.as_ref());
+        if (keel::fs_is_file(p.as_ref())) {
+            candidate = keel::move(p);
+        }
+    }
+    if (candidate.empty()) {
+        for (keel::usize i = 0u; i < search_paths.size(); ++i) {
+            if (search_paths[i].empty()) {
+                continue;
+            }
+            keel::String p = keel::path_join(search_paths[i].as_ref(), fname.as_ref());
+            if (keel::fs_is_file(p.as_ref())) {
+                candidate = keel::move(p);
+                break;
+            }
+        }
+    }
+    if (candidate.empty()) {
+        return false;
+    }
+
+    auto rp = keel::fs_realpath(candidate.as_ref());
+    const keel::String resolved_path = rp.is_ok()
+        ? keel::move(rp.value())
+        : keel::path_normalize(candidate.as_ref());
+    auto txt = keel::fs_read_text(resolved_path.as_ref());
+    if (!txt.is_ok()) {
+        return false;
+    }
+    if (isFunctionOrClassFile(txt.value().as_ref())) {
+        return false;
+    }
+
+    out_code = keel::move(txt.value());
+    out_file = resolved_path.clone();
+    out_dir = keel::String::from(keel::path_dirname(out_file.as_ref()));
+    return true;
+}
 
 } // namespace
 
@@ -41,11 +186,50 @@ void IdeSession::Impl::stopDebugIfActive() {
 }
 
 
+void IdeSession::Impl::applyWireBreakpoints(
+    keel::ArrayRef<WireBreakpoint> file_bps,
+    keel::ArrayRef<keel::u16> legacy_bps,
+    bool force_replace_file_bps
+) {
+    if (!file_bps.empty() || force_replace_file_bps) {
+        keel::Array<DebugSession::FileBreakpoint> conv;
+        conv.reserve(file_bps.size());
+        for (keel::usize i = 0u; i < file_bps.size(); ++i) {
+            if (file_bps[i].line == 0u) {
+                continue;
+            }
+            conv.push_back(DebugSession::FileBreakpoint{
+                file_bps[i].file.clone(),
+                file_bps[i].line,
+                file_bps[i].condition.clone(),
+            });
+        }
+        debugSession_.setFileBreakpoints(conv.as_ref());
+        hasSyncedIdeBreakpoints_.store(true, keel::MemoryOrder::Release);
+    } else if (!legacy_bps.empty()) {
+        debugSession_.setBreakpoints(legacy_bps);
+        hasSyncedIdeBreakpoints_.store(false, keel::MemoryOrder::Release);
+    } else if (!hasSyncedIdeBreakpoints_.load(keel::MemoryOrder::Acquire)) {
+        debugSession_.setBreakpoints(keel::ArrayRef<keel::u16>{});
+    }
+}
+
+void IdeSession::Impl::handleSyncBreakpoints(const keel::ipc::Frame& req) {
+    auto dec = decode_sync_breakpoints_req(req.bytes());
+    if (dec.is_err()) {
+        return;
+    }
+    const SyncBreakpointsRequest& sreq = dec.value();
+    applyWireBreakpoints(sreq.breakpoints.as_ref(), keel::ArrayRef<keel::u16>{}, true);
+    syncedStopOnError_.store(sreq.stop_on_error, keel::MemoryOrder::Release);
+}
+
 void IdeSession::Impl::finishDebugTransition(
     keel::u32 req_id,
     ExecStatus status,
     bool emit_resp,
-    keel::ipc::IpcChannel& channel
+    keel::ipc::IpcChannel& channel,
+    bool was_cancelled
 ) {
     if (debugSession_.takeClearScreen()) {
         worker_detail::sendClearScreenEvent(0u, channel);
@@ -62,7 +246,13 @@ void IdeSession::Impl::finishDebugTransition(
     }
 
     DebugStateResponse resp;
-    if (status == ExecStatus::Paused && debugSession_.isActive()) {
+    if (was_cancelled) {
+        stopDebugIfActive();
+        resp.paused = false;
+        resp.cancelled = true;
+        resp.error_line = 0;
+        resp.error_msg.clear();
+    } else if (status == ExecStatus::Paused && debugSession_.isActive()) {
         pausedSnap_ = debugSession_.snapshot();
         resp.paused = true;
         resp.at_error_pause = debugSession_.atErrorPause();
@@ -105,8 +295,7 @@ void IdeSession::Impl::finishDebugTransition(
         pausedSnap_ = {};
         resp.paused = false;
         resp.script_file = debugScriptFile_.clone();
-        resp.error_line = debugSession_.errorLine();
-        resp.error_msg = debugSession_.errorMessage().clone();
+        fillDebugSessionError(debugSession_, resp);
         if (debugOriginPushed_) {
             engine_.popScriptOrigin();
             debugOriginPushed_ = false;
@@ -125,13 +314,19 @@ void IdeSession::Impl::finishDebugTransition(
     }
 }
 
-void IdeSession::Impl::handleDebugStart(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel) {
+void IdeSession::Impl::handleDebugStart(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel, bool preCancelled) {
     auto dec = decode_debug_start_req(req.bytes());
     if (dec.is_err()) {
         sendError(req.request_id, keel::as<keel::i32>(dec.error().code), "Malformed DebugStartReq", channel);
         return;
     }
     const DebugStartRequest& dreq = dec.value();
+
+    if (preCancelled) {
+        stopDebugIfActive();
+        finishDebugTransition(req.request_id, ExecStatus::Completed, true, channel, /*was_cancelled=*/true);
+        return;
+    }
 
     stopDebugIfActive();
     debugScriptDir_ = dreq.script_dir.clone();
@@ -146,13 +341,10 @@ void IdeSession::Impl::handleDebugStart(const keel::ipc::Frame& req, keel::ipc::
         debugSession_.addWatch(dreq.watches[i].as_ref());
     }
 
-    if (dreq.step_first_line) {
-        debugSession_.setStopOnError(false);
-        debugSession_.setBreakpoints(keel::ArrayRef<keel::u16>{});
-    } else {
-        debugSession_.setStopOnError(dreq.stop_on_error);
-        debugSession_.setBreakpoints(dreq.breakpoints.as_ref());
-    }
+    const bool stop_err = dreq.stop_on_error || syncedStopOnError_.load(keel::MemoryOrder::Acquire);
+    debugSession_.setStopOnError(dreq.step_first_line ? false : stop_err);
+    applyWireBreakpoints(dreq.file_breakpoints.as_ref(), dreq.breakpoints.as_ref(),
+                         !dreq.file_breakpoints.empty());
 
     const keel::String prev_cwd = engine_.cwd().clone();
     const auto prev_paths = snapshotEngineSearchPath();
@@ -162,23 +354,32 @@ void IdeSession::Impl::handleDebugStart(const keel::ipc::Frame& req, keel::ipc::
     {
         beginEvalTelemetryWindow();
         ScopedEvalRunning running_guard(evalRunning_);
-        st = debugSession_.start(dreq.code.as_ref());
+        if (dreq.first_line > 1u || !dreq.context_code.empty()) {
+            st = debugSession_.startSection(
+                dreq.code.as_ref(),
+                keel::max<keel::u32>(1u, dreq.first_line),
+                dreq.context_code.as_ref(),
+                dreq.step_first_line
+            );
+        } else {
+            st = debugSession_.start(dreq.code.as_ref(), dreq.step_first_line);
+        }
     }
+    const bool was_cancelled = engine_.isCancelRequested() || debugSession_.wasCancelled();
     engine_.clearCancel();
 
-    if (dreq.step_first_line && debugSession_.isActive()) {
-        debugSession_.setStopOnError(dreq.stop_on_error);
-        debugSession_.setBreakpoints(dreq.breakpoints.as_ref());
+    if (!was_cancelled && dreq.step_first_line && debugSession_.isActive()) {
+        debugSession_.setStopOnError(stop_err);
     }
 
     worker_detail::reconcileFigureStylesAfterEngineMutation(numkit::gfx::scene(engine_), engine_.allocator());
     refreshResolverSnapshot();
-    finishDebugTransition(req.request_id, st, true, channel);
+    finishDebugTransition(req.request_id, st, true, channel, was_cancelled);
     pushCwdIfChanged(prev_cwd.as_ref(), channel);
     pushSearchPathIfChanged(prev_paths.as_ref(), channel);
 }
 
-void IdeSession::Impl::handleDebugStep(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel) {
+void IdeSession::Impl::handleDebugStep(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel, bool preCancelled) {
     auto dec = decode_debug_step_req(req.bytes());
     if (dec.is_err()) {
         sendError(req.request_id, keel::as<keel::i32>(dec.error().code), "Malformed DebugStepReq", channel);
@@ -186,13 +387,24 @@ void IdeSession::Impl::handleDebugStep(const keel::ipc::Frame& req, keel::ipc::I
     }
     const DebugStepRequest& sreq = dec.value();
 
+    if (preCancelled) {
+        stopDebugIfActive();
+        finishDebugTransition(req.request_id, ExecStatus::Completed, true, channel, /*was_cancelled=*/true);
+        return;
+    }
+
     if (!debugSession_.isActive()) {
         finishDebugTransition(req.request_id, ExecStatus::Completed, true, channel);
         return;
     }
 
-    debugSession_.setStopOnError(sreq.stop_on_error);
-    debugSession_.setBreakpoints(sreq.breakpoints.as_ref());
+    const bool stop_err = sreq.stop_on_error || syncedStopOnError_.load(keel::MemoryOrder::Acquire);
+    debugSession_.setStopOnError(stop_err);
+    if (!sreq.file_breakpoints.empty() || !sreq.breakpoints.empty()
+        || !hasSyncedIdeBreakpoints_.load(keel::MemoryOrder::Acquire)) {
+        applyWireBreakpoints(sreq.file_breakpoints.as_ref(), sreq.breakpoints.as_ref(),
+                             !sreq.file_breakpoints.empty());
+    }
     debugSession_.clearWatches();
     for (keel::usize i = 0u; i < sreq.watches.size(); ++i) {
         debugSession_.addWatch(sreq.watches[i].as_ref());
@@ -221,11 +433,12 @@ void IdeSession::Impl::handleDebugStep(const keel::ipc::Frame& req, keel::ipc::I
         ScopedEvalRunning running_guard(evalRunning_);
         st = debugSession_.resume(worker_detail::toEngineDebugAction(sreq.action));
     }
+    const bool was_cancelled = engine_.isCancelRequested() || debugSession_.wasCancelled();
     engine_.clearCancel();
 
     worker_detail::reconcileFigureStylesAfterEngineMutation(numkit::gfx::scene(engine_), engine_.allocator());
     refreshResolverSnapshot();
-    finishDebugTransition(req.request_id, st, true, channel);
+    finishDebugTransition(req.request_id, st, true, channel, was_cancelled);
     pushCwdIfChanged(prev_cwd.as_ref(), channel);
     pushSearchPathIfChanged(prev_paths.as_ref(), channel);
 }
@@ -316,8 +529,91 @@ void IdeSession::Impl::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcCha
 
     const keel::String prev_cwd = engine_.cwd().clone();
     const auto prev_paths = snapshotEngineSearchPath();
-
     const bool has_origin = !ereq.script_dir.empty() || !ereq.script_file.empty();
+    const bool synced_stop_err = syncedStopOnError_.load(keel::MemoryOrder::Acquire);
+    const bool run_in_debugger = !debugSession_.isActive() && !ereq.silent
+                                 && ereq.emit_workspace_snap
+                                 && (debugSession_.hasFileBreakpoints() || synced_stop_err);
+
+    if (run_in_debugger) {
+        stopDebugIfActive();
+        keel::String resolved_code;
+        keel::String eff_dir = ereq.script_dir.clone();
+        keel::String eff_file = ereq.script_file.clone();
+        keel::StringRef eval_code = ereq.code.as_ref();
+        if (!has_origin
+            && tryResolveTopLevelScriptCommand(
+                engine_, prev_paths.as_ref(), ereq.code.as_ref(),
+                resolved_code, eff_dir, eff_file)) {
+            eval_code = resolved_code.as_ref();
+        }
+        debugScriptDir_ = eff_dir.clone();
+        debugScriptFile_ = eff_file.clone();
+        if (!debugScriptDir_.empty() || !debugScriptFile_.empty()) {
+            engine_.pushScriptOrigin("native", debugScriptDir_.as_ref(), debugScriptFile_.as_ref());
+            debugOriginPushed_ = true;
+        }
+        debugSession_.setStopOnError(synced_stop_err);
+
+        engine_.clearCancel();
+        ExecStatus st = ExecStatus::Completed;
+        {
+            beginEvalTelemetryWindow();
+            ScopedEvalRunning running_guard(evalRunning_);
+            if (ereq.first_line > 1u || !ereq.context_code.empty()) {
+                st = debugSession_.startSection(
+                    eval_code,
+                    keel::max<keel::u32>(1u, ereq.first_line),
+                    ereq.context_code.as_ref()
+                );
+            } else {
+                st = debugSession_.start(eval_code);
+            }
+        }
+        const bool was_cancelled = engine_.isCancelRequested() || debugSession_.wasCancelled();
+        engine_.clearCancel();
+
+        worker_detail::reconcileFigureStylesAfterEngineMutation(numkit::gfx::scene(engine_), engine_.allocator());
+        refreshResolverSnapshot();
+
+        if (was_cancelled) {
+            stopDebugIfActive();
+            resp.ok = false;
+            resp.cancelled = true;
+            resp.error_msg = keel::String::from("Execution cancelled");
+            endEvalTelemetryWindow(channel);
+        } else if (st == ExecStatus::Paused && debugSession_.isActive()) {
+            finishDebugTransition(0u, st, true, channel, false);
+            resp.ok = true;
+        } else {
+            if (debugSession_.takeClearScreen()) {
+                worker_detail::sendClearScreenEvent(req.request_id, channel);
+            }
+            const keel::String dbg_out = debugSession_.takeOutput();
+            if (!dbg_out.empty()) {
+                StdoutChunkEvent evt;
+                evt.eval_request_id = req.request_id;
+                evt.text = dbg_out.clone();
+                auto sf = encode_stdout_chunk(evt);
+                if (sf.is_ok()) keel::discard(channel.send(sf.value()));
+            }
+            fillDebugSessionError(debugSession_, resp);
+            resp.ok = resp.error_msg.empty();
+            stopDebugIfActive();
+            pushWorkspaceSnap(0u, channel);
+            pushFigureListIfChanged(channel);
+            endEvalTelemetryWindow(channel);
+        }
+        pushCwdIfChanged(prev_cwd.as_ref(), channel);
+        pushSearchPathIfChanged(prev_paths.as_ref(), channel);
+
+        auto rf = encode_eval_resp(req.request_id, resp);
+        if (rf.is_ok()) {
+            keel::discard(channel.send(rf.value()));
+        }
+        return;
+    }
+
     Engine::EvalResult r;
     {
         worker_detail::ScopedEngineIoHooks io_hooks(
@@ -347,9 +643,17 @@ void IdeSession::Impl::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcCha
         {
             beginEvalTelemetryWindow();
             ScopedEvalRunning running_guard(evalRunning_);
-            r = !ereq.script_file.empty()
-                ? engine_.evalFileSourceSafe(ereq.code.as_ref(), /*suppressEntryDisplay=*/false)
-                : engine_.evalSafe(ereq.code.as_ref());
+            if (ereq.first_line > 1u || !ereq.context_code.empty()) {
+                r = engine_.evalSectionSafe(
+                    ereq.code.as_ref(),
+                    keel::max<keel::u32>(1u, ereq.first_line),
+                    ereq.context_code.as_ref()
+                );
+            } else {
+                r = !ereq.script_file.empty()
+                    ? engine_.evalFileSourceSafe(ereq.code.as_ref(), /*suppressEntryDisplay=*/false)
+                    : engine_.evalSafe(ereq.code.as_ref());
+            }
         }
     }
 

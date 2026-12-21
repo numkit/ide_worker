@@ -2669,3 +2669,248 @@ TEST(IdeSessionTest, CurvilinearSurfaceNodeBudgetAndConstantLineAlignment)
     (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
     thr.value().join();
 }
+
+TEST(IdeSessionTest, FileBreakpointsDoNotCrossTriggerAndCancelInterruptsDebugContinue) {
+    auto tmp_base = keel::fs_temp_dir();
+    ASSERT_TRUE(tmp_base.is_ok());
+    const keel::String dir = keel::path_join(
+        tmp_base.value().as_ref(),
+        keel::format("nk_worker_dbg_{}", keel::monotonic_ns()).as_ref()
+    );
+    ASSERT_TRUE(keel::fs_create_dirs(dir.as_ref()).is_ok());
+
+    const keel::String place_path = keel::path_join(dir.as_ref(), "place_elements.m");
+    const keel::StringRef place_src =
+        "function y = place_elements(x)\n"
+        "% line 2\n"
+        "a1 = x + 1;\n"
+        "a2 = a1 + 1;\n"
+        "a3 = a2 + 1;\n"
+        "a4 = a3 + 1;\n"
+        "a5 = a4 + 1;\n"
+        "a6 = a5 + 1;\n"
+        "a7 = a6 + 1;\n"
+        "a8 = a7 + 1;\n"
+        "a9 = a8 + 1;\n"
+        "a10 = a9 + 1;\n"
+        "y = a10 + 1;\n"
+        "end\n";
+    ASSERT_TRUE(keel::fs_write_text(place_path.as_ref(), place_src).is_ok());
+
+    const keel::String main_path = keel::path_join(dir.as_ref(), "main_sscan.m");
+    const keel::StringRef main_src =
+        "% 1\n% 2\n% 3\n% 4\n% 5\n% 6\n% 7\n% 8\n% 9\n% 10\n% 11\n% 12\n"
+        "res = place_elements(5);\n"
+        "done_val = res + 1;\n";
+    ASSERT_TRUE(keel::fs_write_text(main_path.as_ref(), main_src).is_ok());
+
+    keel::ipc::ChannelOptions opts{};
+    opts.magic = kIdeMagic;
+    auto pair = keel::ipc::IpcChannel::create_pair(opts);
+    ASSERT_TRUE(pair.is_ok());
+    keel::ipc::IpcChannel server = keel::move(pair.value().first);
+    keel::ipc::IpcChannel client = keel::move(pair.value().second);
+
+    IdeSession session;
+    auto thr = keel::Thread::spawn([&]() {
+        keel::discard(session.runBlocking(server));
+    }, "ide-dbg-test");
+    ASSERT_TRUE(thr.is_ok());
+
+    keel::u32 req_id = 1u;
+    {
+        auto f = encode_set_cwd_req(req_id, dir.as_ref());
+        ASSERT_TRUE(f.is_ok() && client.send(f.value()).is_ok());
+        (void)waitForResponse(client, req_id++, IdeMsgType::CwdResp);
+    }
+
+    // 1) SyncBreakpointsReq with main_sscan.m:13 -> pauses only in main_sscan.m:13,
+    //    and Continue runs past place_elements.m:13 to completion.
+    {
+        SyncBreakpointsRequest sb;
+        sb.stop_on_error = false;
+        sb.breakpoints.push_back(WireBreakpoint{main_path.clone(), 13u, {}});
+        auto sf = encode_sync_breakpoints_req(req_id++, sb);
+        ASSERT_TRUE(sf.is_ok() && client.send(sf.value()).is_ok());
+
+        DebugStartRequest dreq;
+        dreq.code = keel::String::from(main_src);
+        dreq.script_dir = dir.clone();
+        dreq.script_file = main_path.clone();
+        dreq.file_breakpoints.push_back(WireBreakpoint{main_path.clone(), 13u, {}});
+        auto df = encode_debug_start_req(req_id, dreq);
+        ASSERT_TRUE(df.is_ok() && client.send(df.value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::DebugStateResp, 10000ULL);
+        auto dr = decode_debug_state_resp(msg.reply.bytes());
+        ASSERT_TRUE(dr.is_ok());
+        EXPECT_TRUE(dr.value().paused);
+        EXPECT_EQ(dr.value().line, 13u);
+        ASSERT_FALSE(dr.value().frames.empty());
+        EXPECT_EQ(dr.value().frames[0u].file, main_path);
+
+        DebugStepRequest step;
+        step.action = WireDebugAction::Continue;
+        step.file_breakpoints.push_back(WireBreakpoint{main_path.clone(), 13u, {}});
+        auto stf = encode_debug_step_req(req_id, step);
+        ASSERT_TRUE(stf.is_ok() && client.send(stf.value()).is_ok());
+        auto smsg = waitForResponse(client, req_id++, IdeMsgType::DebugStateResp, 10000ULL);
+        auto sdr = decode_debug_state_resp(smsg.reply.bytes());
+        ASSERT_TRUE(sdr.is_ok());
+        EXPECT_FALSE(sdr.value().paused);
+        EXPECT_FALSE(sdr.value().cancelled);
+        EXPECT_TRUE(sdr.value().error_msg.empty());
+    }
+
+    // 2) Terminal EvalReq("main_sscan") automatically hits the synced file breakpoint.
+    {
+        EvalRequest ereq;
+        ereq.code = keel::String::from("main_sscan");
+        ereq.silent = false;
+        ereq.emit_workspace_snap = true;
+        auto ef = encode_eval_req(req_id, ereq);
+        ASSERT_TRUE(ef.is_ok() && client.send(ef.value()).is_ok());
+
+        bool saw_dbg_pause = false;
+        bool saw_eval_resp = false;
+        const keel::u64 deadline_ns = keel::monotonic_ns() + 10000ULL * 1000000ULL;
+        while ((!saw_dbg_pause || !saw_eval_resp) && keel::monotonic_ns() < deadline_ns) {
+            auto rx = client.recv_timeout(2000ULL);
+            ASSERT_TRUE(rx.is_ok());
+            const IdeMsgType mt = static_cast<IdeMsgType>(rx.value().msg_type);
+            if (mt == IdeMsgType::DebugStateResp) {
+                auto dr = decode_debug_state_resp(rx.value().bytes());
+                ASSERT_TRUE(dr.is_ok());
+                if (dr.value().paused && dr.value().line == 13u) {
+                    saw_dbg_pause = true;
+                }
+            } else if (mt == IdeMsgType::EvalResp && rx.value().request_id == req_id) {
+                auto er = decode_eval_resp(rx.value().bytes());
+                ASSERT_TRUE(er.is_ok());
+                EXPECT_TRUE(er.value().ok) << er.value().error_msg.c_str();
+                saw_eval_resp = true;
+                if (!er.value().ok) {
+                    break;
+                }
+            }
+        }
+        if (saw_dbg_pause) {
+            DebugStepRequest stop_req;
+            stop_req.action = WireDebugAction::Stop;
+            auto stf = encode_debug_step_req(++req_id, stop_req);
+            ASSERT_TRUE(stf.is_ok() && client.send(stf.value()).is_ok());
+            (void)waitForResponse(client, req_id++, IdeMsgType::DebugStateResp, 5000ULL);
+        } else {
+            ++req_id;
+        }
+        EXPECT_TRUE(saw_dbg_pause);
+        EXPECT_TRUE(saw_eval_resp);
+    }
+
+    // 3) CancelReq interrupts a running DebugStepReq(Continue) even with stop_on_error=true,
+    //    returning cancelled=true with empty error_msg (no error-pause).
+    {
+        SyncBreakpointsRequest sb;
+        sb.stop_on_error = true;
+        auto sf = encode_sync_breakpoints_req(req_id++, sb);
+        ASSERT_TRUE(sf.is_ok() && client.send(sf.value()).is_ok());
+
+        DebugStartRequest dreq;
+        dreq.code = keel::String::from("x = 0;\nwhile true\n  x = x + 1;\nend\n");
+        dreq.stop_on_error = true;
+        dreq.step_first_line = true;
+        auto df = encode_debug_start_req(req_id, dreq);
+        ASSERT_TRUE(df.is_ok() && client.send(df.value()).is_ok());
+        auto pmsg = waitForResponse(client, req_id++, IdeMsgType::DebugStateResp, 10000ULL);
+        auto pdr = decode_debug_state_resp(pmsg.reply.bytes());
+        ASSERT_TRUE(pdr.is_ok());
+        EXPECT_TRUE(pdr.value().paused);
+
+        const keel::u32 cont_req_id = req_id++;
+        DebugStepRequest cont;
+        cont.action = WireDebugAction::Continue;
+        cont.stop_on_error = true;
+        auto cf = encode_debug_step_req(cont_req_id, cont);
+        ASSERT_TRUE(cf.is_ok() && client.send(cf.value()).is_ok());
+
+        keel::sleep_ms(80ULL);
+        const keel::u32 cancel_id = req_id++;
+        ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::CancelReq), cancel_id).is_ok());
+
+        bool saw_cancel_pong = false;
+        bool saw_cont_done = false;
+        const keel::u64 deadline_ns = keel::monotonic_ns() + 10000ULL * 1000000ULL;
+        while ((!saw_cancel_pong || !saw_cont_done) && keel::monotonic_ns() < deadline_ns) {
+            auto rx = client.recv_timeout(2000ULL);
+            ASSERT_TRUE(rx.is_ok());
+            const IdeMsgType mt = static_cast<IdeMsgType>(rx.value().msg_type);
+            if (mt == IdeMsgType::PongResp && rx.value().request_id == cancel_id) {
+                saw_cancel_pong = true;
+            } else if (mt == IdeMsgType::DebugStateResp && rx.value().request_id == cont_req_id) {
+                auto cdr = decode_debug_state_resp(rx.value().bytes());
+                ASSERT_TRUE(cdr.is_ok());
+                EXPECT_FALSE(cdr.value().paused);
+                EXPECT_TRUE(cdr.value().cancelled);
+                EXPECT_TRUE(cdr.value().error_msg.empty());
+                saw_cont_done = true;
+            }
+        }
+        EXPECT_TRUE(saw_cancel_pong);
+        EXPECT_TRUE(saw_cont_done);
+    }
+
+    // 4) Run Section (first_line > 1 + context_code with trailing local function) pauses at exact 1-based line.
+    {
+        const keel::String sec_file = keel::path_join(dir.as_ref(), "sec_worker.m");
+        const keel::StringRef full_src =
+            "%% Sec 1\n"                     // 1
+            "s0 = 1;\n"                      // 2
+            "%% Sec 2\n"                     // 3
+            "v = loc_double(6);\n"           // 4
+            "w = v + 2;\n"                   // 5
+            "function y = loc_double(x)\n"   // 6
+            "y = x * 2;\n"                   // 7
+            "end\n";                         // 8
+        const keel::StringRef sec2_src =
+            "%% Sec 2\n"                     // 3
+            "v = loc_double(6);\n"           // 4
+            "w = v + 2;\n";                  // 5
+        ASSERT_TRUE(keel::fs_write_text(sec_file.as_ref(), full_src).is_ok());
+
+        SyncBreakpointsRequest sb;
+        sb.breakpoints.push_back(WireBreakpoint{sec_file.clone(), 5u, {}});
+        sb.stop_on_error = false;
+        auto sf = encode_sync_breakpoints_req(req_id++, sb);
+        ASSERT_TRUE(sf.is_ok() && client.send(sf.value()).is_ok());
+
+        DebugStartRequest dreq;
+        dreq.code = keel::String::from(sec2_src);
+        dreq.first_line = 3u;
+        dreq.context_code = keel::String::from(full_src);
+        dreq.script_dir = dir.clone();
+        dreq.script_file = sec_file.clone();
+        dreq.file_breakpoints.push_back(WireBreakpoint{sec_file.clone(), 5u, {}});
+        auto df = encode_debug_start_req(req_id, dreq);
+        ASSERT_TRUE(df.is_ok() && client.send(df.value()).is_ok());
+
+        auto pmsg = waitForResponse(client, req_id++, IdeMsgType::DebugStateResp, 10000ULL);
+        auto pdr = decode_debug_state_resp(pmsg.reply.bytes());
+        ASSERT_TRUE(pdr.is_ok());
+        EXPECT_TRUE(pdr.value().paused);
+        EXPECT_EQ(pdr.value().line, 5u);
+
+        DebugStepRequest cont;
+        cont.action = WireDebugAction::Continue;
+        auto cf = encode_debug_step_req(req_id, cont);
+        ASSERT_TRUE(cf.is_ok() && client.send(cf.value()).is_ok());
+        auto cmsg = waitForResponse(client, req_id++, IdeMsgType::DebugStateResp, 10000ULL);
+        auto cdr = decode_debug_state_resp(cmsg.reply.bytes());
+        ASSERT_TRUE(cdr.is_ok());
+        EXPECT_FALSE(cdr.value().paused);
+        EXPECT_TRUE(cdr.value().error_msg.empty()) << cdr.value().error_msg.c_str();
+    }
+
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::ShutdownReq), req_id).is_ok());
+    (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
+    thr.value().join();
+    keel::discard(keel::fs_remove_all(dir.as_ref()));
+}

@@ -812,12 +812,16 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
         }
         return true;
     }
+    case IdeMsgType::SyncBreakpointsReq: {
+        handleSyncBreakpoints(req);
+        return true;
+    }
     case IdeMsgType::DebugStartReq: {
-        handleDebugStart(req, channel);
+        handleDebugStart(req, channel, false);
         return true;
     }
     case IdeMsgType::DebugStepReq: {
-        handleDebugStep(req, channel);
+        handleDebugStep(req, channel, false);
         return true;
     }
     case IdeMsgType::DebugSelectFrameReq: {
