@@ -38,7 +38,14 @@ void projectStandardAxes(
     dst.polar = (scene.classOf(ax_id) == gfx::ClassId::PolarAxes);
     dst.visible = !eqNoCase(propStr(scene, ax_id, "Visible", mr).as_ref(), "off");
 
-    if (scene.hasProperty(ax_id, "Position")) {
+    keel::f64 base_pos[4] = {0.0, 0.0, 0.0, 0.0};
+    if (scene.tryGetBasePosition(ax_id, base_pos) && base_pos[2] > 0.0 && base_pos[3] > 0.0) {
+        dst.pos_left = base_pos[0];
+        dst.pos_bottom = base_pos[1];
+        dst.pos_width = base_pos[2];
+        dst.pos_height = base_pos[3];
+        dst.pos_is_outer_slot = true;
+    } else if (scene.hasProperty(ax_id, "Position")) {
         const Value pos = scene.getProperty(ax_id, "Position", mr);
         if (pos.isNumeric() && pos.numel() >= 4u) {
             keel::ArenaTemp scratch = keel::get_scratch(mr);
@@ -48,6 +55,7 @@ void projectStandardAxes(
             dst.pos_width = pv[2u];
             dst.pos_height = pv[3u];
         }
+        dst.pos_is_outer_slot = false;
     }
 
     if (const gfx::NodeId tid = scene.decorationId(ax_id, gfx::DecorationSlot::Title); tid != gfx::kInvalidNodeId) {
