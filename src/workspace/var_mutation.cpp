@@ -1,4 +1,5 @@
 #include "workspace/var_service.hpp"
+#include "workspace/hdf5_inspect_service.hpp"
 
 #include "format/value_format.hpp"
 
@@ -154,17 +155,15 @@ const Value* findRootVariable(
     return cur;
 }
 
-const Value* resolveValuePath(
-    Engine& engine,
-    const DebugSession::Snapshot* debug_snap,
-    keel::StringRef root_name,
+const Value* resolveSubValueSteps(
+    const Value* start,
     keel::ArrayRef<InspectStep> path,
     keel::Array<Value>& temp_owners,
     keel::String& err_out
 ) {
-    const Value* cur = findRootVariable(engine, debug_snap, root_name);
+    const Value* cur = start;
     if (!cur) {
-        err_out = keel::format("Variable '{}' not found", root_name);
+        err_out = keel::String::from("Target value is null");
         return nullptr;
     }
 
@@ -232,6 +231,22 @@ const Value* resolveValuePath(
         }
     }
     return cur;
+}
+
+const Value* resolveValuePath(
+    Engine& engine,
+    const DebugSession::Snapshot* debug_snap,
+    keel::StringRef root_name,
+    keel::ArrayRef<InspectStep> path,
+    keel::Array<Value>& temp_owners,
+    keel::String& err_out
+) {
+    const Value* cur = findRootVariable(engine, debug_snap, root_name);
+    if (!cur) {
+        err_out = keel::format("Variable '{}' not found", root_name);
+        return nullptr;
+    }
+    return resolveSubValueSteps(cur, path, temp_owners, err_out);
 }
 
 bool isValidIdentifier(keel::StringRef s) noexcept {
@@ -409,6 +424,10 @@ void handleGetVarShape(
         sendError(req.request_id, keel::as<keel::i32>(dec.error().code), "Malformed GetVarShapeReq", channel);
         return;
     }
+    if (isHdf5InspectRoot(dec.value().root_name.as_ref())) {
+        handleHdf5GetVarShape(engine, dec.value(), req.request_id, channel);
+        return;
+    }
     keel::Array<Value> owners;
     keel::String err;
     const Value* val = resolveValuePath(engine, debug_snap, dec.value().root_name.as_ref(), dec.value().path.as_ref(), owners, err);
@@ -436,6 +455,10 @@ void handleGetVarStats(
     auto dec = decode_var_stats_req(req.bytes());
     if (dec.is_err()) {
         sendError(req.request_id, keel::as<keel::i32>(dec.error().code), "Malformed GetVarStatsReq", channel);
+        return;
+    }
+    if (isHdf5InspectRoot(dec.value().root_name.as_ref())) {
+        handleHdf5GetVarStats(engine, dec.value(), req.request_id, channel);
         return;
     }
     keel::Array<Value> owners;

@@ -1,4 +1,5 @@
 #include "workspace/var_service.hpp"
+#include "workspace/hdf5_inspect_service.hpp"
 
 #include "format/value_format.hpp"
 
@@ -21,32 +22,19 @@
 namespace numkit::ide {
 
 
-void handleGetVarTile(
-    Engine& engine,
-    const DebugSession::Snapshot* debug_snap,
-    const keel::ipc::Frame& req,
-    keel::ipc::IpcChannel& channel
+void populateVarTileFromValue(
+    const Value& val_ref,
+    const VarTileRequest& treq,
+    VarTileResponse& resp
 ) {
-    auto dec = decode_var_tile_req(req.bytes());
-    if (dec.is_err()) {
-        sendError(req.request_id, keel::as<keel::i32>(dec.error().code), "Malformed GetVarTileReq", channel);
-        return;
-    }
-    const VarTileRequest& treq = dec.value();
-    keel::Array<Value> owners;
-    keel::String err;
-    const Value* val = resolveValuePath(engine, debug_snap, treq.root_name.as_ref(), treq.path.as_ref(), owners, err);
-    if (!val) {
-        sendError(req.request_id, keel::as<keel::i32>(keel::ErrorCode::NotFound), err.as_ref(), channel);
-        return;
-    }
+    const Value* val = &val_ref;
+    resp = VarTileResponse{};
 
     if (const TablePayload* tp = tablePayloadConst(*val)) {
         const keel::usize time_off = (tp->isTimetable && !tp->rowTimes.isEmpty()) ? 1u : 0u;
         const keel::usize total_rows = tp->nrows;
         const keel::usize total_cols = time_off + tp->width();
 
-        VarTileResponse resp;
         resp.class_name = formatValueClassName(*val);
         resp.dtype = WireDType::Object;
         resp.dims.push_back(keel::as<keel::u64>(tp->nrows));
@@ -61,8 +49,6 @@ void handleGetVarTile(
         if (total_rows == 0u || total_cols == 0u ||
             treq.row0 >= resp.total_rows || treq.col0 >= resp.total_cols ||
             treq.rows == 0u || treq.cols == 0u) {
-            auto f = encode_var_tile_resp(req.request_id, resp);
-            if (f.is_ok()) keel::discard(channel.send(f.value()));
             return;
         }
 
@@ -102,10 +88,6 @@ void handleGetVarTile(
             }
         }
 
-        auto f = encode_var_tile_resp(req.request_id, resp);
-        if (f.is_ok()) {
-            keel::discard(channel.send(f.value()));
-        }
         return;
     }
 
@@ -114,7 +96,6 @@ void handleGetVarTile(
     const keel::usize total_rows = lay.total_rows;
     const keel::usize total_cols = lay.total_cols;
 
-    VarTileResponse resp;
     resp.class_name = formatValueClassName(*val);
     resp.dtype = toWireDType(val->type());
     for (keel::i32 i = 0; i < d.ndim(); ++i) {
@@ -130,8 +111,6 @@ void handleGetVarTile(
     if (total_rows == 0u || total_cols == 0u ||
         treq.row0 >= resp.total_rows || treq.col0 >= resp.total_cols ||
         treq.rows == 0u || treq.cols == 0u) {
-        auto f = encode_var_tile_resp(req.request_id, resp);
-        if (f.is_ok()) keel::discard(channel.send(f.value()));
         return;
     }
 
@@ -269,36 +248,47 @@ void handleGetVarTile(
         }
     }
 
+}
+
+void handleGetVarTile(
+    Engine& engine,
+    const DebugSession::Snapshot* debug_snap,
+    const keel::ipc::Frame& req,
+    keel::ipc::IpcChannel& channel
+) {
+    auto dec = decode_var_tile_req(req.bytes());
+    if (dec.is_err()) {
+        sendError(req.request_id, keel::as<keel::i32>(dec.error().code), "Malformed GetVarTileReq", channel);
+        return;
+    }
+    const VarTileRequest& treq = dec.value();
+    if (isHdf5InspectRoot(treq.root_name.as_ref())) {
+        handleHdf5GetVarTile(engine, treq, req.request_id, channel);
+        return;
+    }
+    keel::Array<Value> owners;
+    keel::String err;
+    const Value* val = resolveValuePath(engine, debug_snap, treq.root_name.as_ref(), treq.path.as_ref(), owners, err);
+    if (!val) {
+        sendError(req.request_id, keel::as<keel::i32>(keel::ErrorCode::NotFound), err.as_ref(), channel);
+        return;
+    }
+    VarTileResponse resp;
+    populateVarTileFromValue(*val, treq, resp);
     auto f = encode_var_tile_resp(req.request_id, resp);
     if (f.is_ok()) {
         keel::discard(channel.send(f.value()));
     }
 }
 
-void handleInspectPath(
-    Engine& engine,
-    const DebugSession::Snapshot* debug_snap,
-    const keel::ipc::Frame& req,
-    keel::ipc::IpcChannel& channel
+void populateInspectPathFromValue(
+    const Value& val_ref,
+    keel::StringRef self_name,
+    const InspectPathRequest& ireq,
+    InspectPathResponse& resp
 ) {
-    auto dec = decode_inspect_path_req(req.bytes());
-    if (dec.is_err()) {
-        sendError(req.request_id, keel::as<keel::i32>(dec.error().code), "Malformed InspectPathReq", channel);
-        return;
-    }
-    const InspectPathRequest& ireq = dec.value();
-    keel::Array<Value> owners;
-    keel::String err;
-    const Value* val = resolveValuePath(engine, debug_snap, ireq.root_name.as_ref(), ireq.path.as_ref(), owners, err);
-    if (!val) {
-        sendError(req.request_id, keel::as<keel::i32>(keel::ErrorCode::NotFound), err.as_ref(), channel);
-        return;
-    }
-
-    InspectPathResponse resp;
-    const keel::StringRef self_name = ireq.path.empty()
-        ? ireq.root_name.as_ref()
-        : ireq.path.back().field_name.as_ref();
+    const Value* val = &val_ref;
+    resp = InspectPathResponse{};
     resp.self_meta = buildVarEntry(self_name, *val, VarStatsScope::None);
 
     const Dims& d = val->dims();
@@ -467,7 +457,37 @@ void handleInspectPath(
     } else {
         resp.node_kind = InspectNodeKind::MatrixOrScalar;
     }
+}
 
+void handleInspectPath(
+    Engine& engine,
+    const DebugSession::Snapshot* debug_snap,
+    const keel::ipc::Frame& req,
+    keel::ipc::IpcChannel& channel
+) {
+    auto dec = decode_inspect_path_req(req.bytes());
+    if (dec.is_err()) {
+        sendError(req.request_id, keel::as<keel::i32>(dec.error().code), "Malformed InspectPathReq", channel);
+        return;
+    }
+    const InspectPathRequest& ireq = dec.value();
+    if (isHdf5InspectRoot(ireq.root_name.as_ref())) {
+        handleHdf5InspectPath(engine, ireq, req.request_id, channel);
+        return;
+    }
+    keel::Array<Value> owners;
+    keel::String err;
+    const Value* val = resolveValuePath(engine, debug_snap, ireq.root_name.as_ref(), ireq.path.as_ref(), owners, err);
+    if (!val) {
+        sendError(req.request_id, keel::as<keel::i32>(keel::ErrorCode::NotFound), err.as_ref(), channel);
+        return;
+    }
+
+    InspectPathResponse resp;
+    const keel::StringRef self_name = ireq.path.empty()
+        ? ireq.root_name.as_ref()
+        : ireq.path.back().field_name.as_ref();
+    populateInspectPathFromValue(*val, self_name, ireq, resp);
     auto f = encode_inspect_path_resp(req.request_id, resp);
     if (f.is_ok()) {
         keel::discard(channel.send(f.value()));

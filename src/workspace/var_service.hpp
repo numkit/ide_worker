@@ -18,6 +18,13 @@ namespace numkit::ide {
     keel::StringRef root_name
 );
 
+[[nodiscard]] const Value* resolveSubValueSteps(
+    const Value* start,
+    keel::ArrayRef<InspectStep> path,
+    keel::Array<Value>& temp_owners,
+    keel::String& err_out
+);
+
 [[nodiscard]] const Value* resolveValuePath(
     Engine& engine,
     const DebugSession::Snapshot* debug_snap,
@@ -25,6 +32,19 @@ namespace numkit::ide {
     keel::ArrayRef<InspectStep> path,
     keel::Array<Value>& temp_owners,
     keel::String& err_out
+);
+
+void populateVarTileFromValue(
+    const Value& val,
+    const VarTileRequest& treq,
+    VarTileResponse& resp
+);
+
+void populateInspectPathFromValue(
+    const Value& val,
+    keel::StringRef self_name,
+    const InspectPathRequest& ireq,
+    InspectPathResponse& resp
 );
 
 [[nodiscard]] bool isValidIdentifier(keel::StringRef s) noexcept;

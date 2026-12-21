@@ -3297,3 +3297,264 @@ TEST(IdeSessionTest, DebugSessionLiveStdoutAndCoherentBackpressure) {
     (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
     thr.value().join();
 }
+
+TEST(IdeSessionTest, Hdf5StreamingInspectorGroupsJsonCompoundAndHyperslabTiles)
+{
+    auto tmp_dir_res = keel::fs_create_temp_dir("numkit_ide_h5_");
+    ASSERT_TRUE(tmp_dir_res.is_ok());
+    const keel::String tmp_dir = keel::path_normalize(tmp_dir_res.value());
+    const keel::String h5_file = keel::path_normalize(keel::path_join(tmp_dir.as_ref(), "sample_nde.nde"));
+    const keel::String h5_root = keel::format("h5://{}", h5_file);
+
+    keel::ipc::ChannelOptions opts{};
+    opts.magic = kIdeMagic;
+    auto pair = keel::ipc::IpcChannel::create_pair(opts);
+    ASSERT_TRUE(pair.is_ok());
+    keel::ipc::IpcChannel client = keel::move(pair.value().first);
+    keel::ipc::IpcChannel server = keel::move(pair.value().second);
+
+    IdeSession session;
+    auto thr = keel::Thread::spawn([&]() {
+        (void)session.runBlocking(server);
+    }, "ide-test-h5");
+    ASSERT_TRUE(thr.is_ok());
+
+    keel::u32 req_id = 1u;
+
+    // Build a synthetic .nde/HDF5 file using engine builtins (JSON /Properties + 3D single /Public/Vol + attr)
+    {
+        EvalRequest mk;
+        mk.code = keel::format(
+            "fp = '{}'; "
+            "h5create(fp, '/Properties', [1 1], 'Datatype', 'string'); "
+            "h5write(fp, '/Properties', string('{{\"file\":{{\"formatVersion\":\"4.2.0\"}}}}')); "
+            "vol = single(zeros(32, 20, 5)); "
+            "for p = 1:5; for c = 1:20; for r = 1:32; vol(r, c, p) = single(r + 100*c + 10000*p); end; end; end; "
+            "h5create(fp, '/Public/Vol', [32 20 5], 'Datatype', 'single'); "
+            "h5write(fp, '/Public/Vol', vol); "
+            "h5writeatt(fp, '/Public/Vol', 'unit', 'Percent'); "
+            "clear vol;",
+            h5_file
+        );
+        ASSERT_TRUE(client.send(encode_eval_req(req_id, mk).value()).is_ok());
+        auto ev = waitForResponse(client, req_id++, IdeMsgType::EvalResp, 10000ULL);
+        auto ed = decode_eval_resp(ev.reply.bytes());
+        ASSERT_TRUE(ed.is_ok());
+        ASSERT_TRUE(ed.value().ok) << ed.value().error_msg.c_str();
+    }
+
+    // 1. Root inspection exposes /Public, /Properties, and auto-decoded @json:Properties
+    {
+        InspectPathRequest ireq;
+        ireq.root_name = h5_root.clone();
+        ASSERT_TRUE(client.send(encode_inspect_path_req(req_id, ireq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::InspectPathResp);
+        auto dec = decode_inspect_path_resp(msg.reply.bytes());
+        ASSERT_TRUE(dec.is_ok());
+        EXPECT_EQ(dec.value().node_kind, InspectNodeKind::StructScalar);
+        bool saw_public = false;
+        bool saw_props_raw = false;
+        bool saw_props_json = false;
+        for (keel::usize i = 0u; i < dec.value().children.size(); ++i) {
+            const keel::StringRef nm = dec.value().children[i].name.as_ref();
+            if (nm == "/Public") saw_public = true;
+            if (nm == "/Properties") saw_props_raw = true;
+            if (nm == "@json:Properties") saw_props_json = true;
+        }
+        EXPECT_TRUE(saw_public);
+        EXPECT_TRUE(saw_props_raw);
+        EXPECT_TRUE(saw_props_json);
+    }
+
+    // 2. Drill into @json:Properties -> .file -> .formatVersion
+    {
+        InspectPathRequest ireq;
+        ireq.root_name = h5_root.clone();
+        ireq.path.push_back(InspectStep{StepKind::Field, 0u, keel::String::from("@json:Properties")});
+        ireq.path.push_back(InspectStep{StepKind::Field, 0u, keel::String::from("file")});
+        ASSERT_TRUE(client.send(encode_inspect_path_req(req_id, ireq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::InspectPathResp);
+        auto dec = decode_inspect_path_resp(msg.reply.bytes());
+        ASSERT_TRUE(dec.is_ok());
+        ASSERT_EQ(dec.value().node_kind, InspectNodeKind::StructScalar);
+        ASSERT_EQ(dec.value().children.size(), 1u);
+        EXPECT_EQ(dec.value().children[0u].name, "formatVersion");
+        EXPECT_TRUE(dec.value().children[0u].preview.contains("4.2.0"));
+    }
+
+    // 3. Drill into /Public/Vol -> MatrixOrScalar [32 x 20 x 5] single
+    {
+        InspectPathRequest ireq;
+        ireq.root_name = h5_root.clone();
+        ireq.path.push_back(InspectStep{StepKind::Field, 0u, keel::String::from("/Public")});
+        ireq.path.push_back(InspectStep{StepKind::Field, 0u, keel::String::from("/Vol")});
+        ASSERT_TRUE(client.send(encode_inspect_path_req(req_id, ireq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::InspectPathResp);
+        auto dec = decode_inspect_path_resp(msg.reply.bytes());
+        ASSERT_TRUE(dec.is_ok());
+        EXPECT_EQ(dec.value().node_kind, InspectNodeKind::MatrixOrScalar);
+        EXPECT_EQ(dec.value().self_meta.dtype, WireDType::Float32);
+        ASSERT_EQ(dec.value().self_meta.dims.size(), 3u);
+        EXPECT_EQ(dec.value().self_meta.dims[0u], 32u);
+        EXPECT_EQ(dec.value().self_meta.dims[1u], 20u);
+        EXPECT_EQ(dec.value().self_meta.dims[2u], 5u);
+    }
+
+    // 4. Stream sub-tile on page 2 (1-based p=3) and verify exact values
+    {
+        VarTileRequest treq;
+        treq.root_name = h5_root.clone();
+        treq.path.push_back(InspectStep{StepKind::Field, 0u, keel::String::from("/Public")});
+        treq.path.push_back(InspectStep{StepKind::Field, 0u, keel::String::from("/Vol")});
+        treq.row0 = 10u;
+        treq.col0 = 5u;
+        treq.rows = 6u;
+        treq.cols = 4u;
+        treq.page = 2u;
+        ASSERT_TRUE(client.send(encode_var_tile_req(req_id, treq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::VarTileResp);
+        auto dec = decode_var_tile_resp(msg.reply.bytes());
+        ASSERT_TRUE(dec.is_ok());
+        const VarTileResponse& tr = dec.value();
+        EXPECT_EQ(tr.dtype, WireDType::Float32);
+        EXPECT_EQ(tr.tile_rows, 6u);
+        EXPECT_EQ(tr.tile_cols, 4u);
+        const keel::f32* fdata = reinterpret_cast<const keel::f32*>(tr.raw_bytes.data());
+        ASSERT_EQ(tr.raw_bytes.size(), 24u * sizeof(keel::f32));
+        for (keel::u32 c = 0u; c < 4u; ++c) {
+            for (keel::u32 r = 0u; r < 6u; ++r) {
+                const keel::f32 expected = keel::as<keel::f32>((10u + r + 1u) + 100u * (5u + c + 1u) + 10000u * 3u);
+                EXPECT_FLOAT_EQ(fdata[c * 6u + r], expected);
+            }
+        }
+    }
+
+    // 5. Transposed slice (row_dim=2, col_dim=0, fixed dim 1 index = 3 -> 1-based c=4)
+    {
+        VarTileRequest treq;
+        treq.root_name = h5_root.clone();
+        treq.path.push_back(InspectStep{StepKind::Field, 0u, keel::String::from("/Public")});
+        treq.path.push_back(InspectStep{StepKind::Field, 0u, keel::String::from("/Vol")});
+        treq.slice.row_dim = 2u;
+        treq.slice.col_dim = 0u;
+        treq.slice.indices.push_back(0u);
+        treq.slice.indices.push_back(3u);
+        treq.slice.indices.push_back(0u);
+        treq.row0 = 0u;
+        treq.col0 = 0u;
+        treq.rows = 5u;
+        treq.cols = 3u;
+        ASSERT_TRUE(client.send(encode_var_tile_req(req_id, treq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::VarTileResp);
+        auto dec = decode_var_tile_resp(msg.reply.bytes());
+        ASSERT_TRUE(dec.is_ok());
+        const VarTileResponse& tr = dec.value();
+        EXPECT_EQ(tr.tile_rows, 5u);
+        EXPECT_EQ(tr.tile_cols, 3u);
+        const keel::f32* fdata = reinterpret_cast<const keel::f32*>(tr.raw_bytes.data());
+        for (keel::u32 c = 0u; c < 3u; ++c) {
+            for (keel::u32 r = 0u; r < 5u; ++r) {
+                const keel::f32 expected = keel::as<keel::f32>((c + 1u) + 100u * 4u + 10000u * (r + 1u));
+                EXPECT_FLOAT_EQ(fdata[c * 5u + r], expected);
+            }
+        }
+    }
+
+    // 6. Stats on page 2 (1-based p=3 -> min = 30101, max = 32032)
+    {
+        VarStatsRequest sreq;
+        sreq.root_name = h5_root.clone();
+        sreq.path.push_back(InspectStep{StepKind::Field, 0u, keel::String::from("/Public")});
+        sreq.path.push_back(InspectStep{StepKind::Field, 0u, keel::String::from("/Vol")});
+        sreq.page = 2;
+        sreq.scope = VarStatsScope::BasicOnly;
+        ASSERT_TRUE(client.send(encode_var_stats_req(req_id, sreq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::VarStatsResp);
+        auto dec = decode_var_stats_resp(msg.reply.bytes());
+        ASSERT_TRUE(dec.is_ok());
+        EXPECT_TRUE(dec.value().stats.has_basic);
+        EXPECT_DOUBLE_EQ(dec.value().stats.min_val, 30101.0);
+        EXPECT_DOUBLE_EQ(dec.value().stats.max_val, 32032.0);
+    }
+
+    // 7. Mutations on h5:// roots are rejected cleanly as read-only
+    {
+        MutateVarRequest mreq;
+        mreq.kind = MutateKind::DeleteVar;
+        mreq.root_name = h5_root.clone();
+        ASSERT_TRUE(client.send(encode_mutate_var_req(req_id, mreq).value()).is_ok());
+        auto msg = waitForResponse(client, req_id++, IdeMsgType::MutateVarResp);
+        auto dec = decode_mutate_var_resp(msg.reply.bytes());
+        ASSERT_TRUE(dec.is_ok());
+        EXPECT_FALSE(dec.value().ok);
+        EXPECT_TRUE(dec.value().error_msg.contains("read-only"));
+    }
+
+    // 8. Real compound ECA 4.3 .nde file check (when present locally)
+    if (keel::fs_is_file("C:/Users/User/Data/NDT/ndeformat/Subsurface_ECA_18kHz-4.3.nde")) {
+        const keel::String eca_root = keel::String::from("h5://C:/Users/User/Data/NDT/ndeformat/Subsurface_ECA_18kHz-4.3.nde");
+        InspectPathRequest ireq;
+        ireq.root_name = eca_root.clone();
+        ireq.path.push_back(InspectStep{StepKind::Field, 0u, keel::String::from("/Public")});
+        ireq.path.push_back(InspectStep{StepKind::Field, 0u, keel::String::from("/Groups")});
+        ireq.path.push_back(InspectStep{StepKind::Field, 0u, keel::String::from("/0")});
+        ireq.path.push_back(InspectStep{StepKind::Field, 0u, keel::String::from("/Datasets")});
+        ireq.path.push_back(InspectStep{StepKind::Field, 0u, keel::String::from("/0-Impedance")});
+        ASSERT_TRUE(client.send(encode_inspect_path_req(req_id, ireq).value()).is_ok());
+        auto imsg = waitForResponse(client, req_id++, IdeMsgType::InspectPathResp);
+        auto idec = decode_inspect_path_resp(imsg.reply.bytes());
+        ASSERT_TRUE(idec.is_ok());
+        EXPECT_EQ(idec.value().node_kind, InspectNodeKind::StructScalar);
+        bool saw_r = false;
+        bool saw_i = false;
+        for (keel::usize ci = 0u; ci < idec.value().children.size(); ++ci) {
+            if (idec.value().children[ci].name == "r") saw_r = true;
+            if (idec.value().children[ci].name == "i") saw_i = true;
+        }
+        EXPECT_TRUE(saw_r);
+        EXPECT_TRUE(saw_i);
+
+        VarTileRequest treq;
+        treq.root_name = eca_root.clone();
+        for (keel::usize pi = 0u; pi < ireq.path.size(); ++pi) {
+            treq.path.push_back(ireq.path[pi].clone());
+        }
+        treq.path.push_back(InspectStep{StepKind::Field, 0u, keel::String::from("r")});
+        treq.rows = 16u;
+        treq.cols = 8u;
+        ASSERT_TRUE(client.send(encode_var_tile_req(req_id, treq).value()).is_ok());
+        auto tmsg = waitForResponse(client, req_id++, IdeMsgType::VarTileResp);
+        auto tdec = decode_var_tile_resp(tmsg.reply.bytes());
+        ASSERT_TRUE(tdec.is_ok());
+        EXPECT_EQ(tdec.value().dtype, WireDType::Int32);
+        EXPECT_EQ(tdec.value().tile_rows, 16u);
+        EXPECT_EQ(tdec.value().tile_cols, 8u);
+    }
+
+    // 9. Real 261 MB TFM raster .nde streaming tile check (when present locally)
+    if (keel::fs_is_file("C:/Users/User/Data/NDT/ndeformat/CFRP_Plate_TFM-Raster_sk90-4.2.nde")) {
+        const keel::String tfm_root = keel::String::from("h5://C:/Users/User/Data/NDT/ndeformat/CFRP_Plate_TFM-Raster_sk90-4.2.nde");
+        VarTileRequest treq;
+        treq.root_name = tfm_root.clone();
+        treq.path.push_back(InspectStep{StepKind::Field, 0u, keel::String::from("/Public")});
+        treq.path.push_back(InspectStep{StepKind::Field, 0u, keel::String::from("/Groups")});
+        treq.path.push_back(InspectStep{StepKind::Field, 0u, keel::String::from("/1")});
+        treq.path.push_back(InspectStep{StepKind::Field, 0u, keel::String::from("/Datasets")});
+        treq.path.push_back(InspectStep{StepKind::Field, 0u, keel::String::from("/0-TfmValue")});
+        treq.page = 5u;
+        treq.rows = 16u;
+        treq.cols = 16u;
+        ASSERT_TRUE(client.send(encode_var_tile_req(req_id, treq).value()).is_ok());
+        auto tmsg = waitForResponse(client, req_id++, IdeMsgType::VarTileResp);
+        auto tdec = decode_var_tile_resp(tmsg.reply.bytes());
+        ASSERT_TRUE(tdec.is_ok());
+        EXPECT_EQ(tdec.value().dtype, WireDType::Float32);
+        EXPECT_EQ(tdec.value().tile_rows, 16u);
+        EXPECT_EQ(tdec.value().tile_cols, 16u);
+    }
+
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::ShutdownReq), req_id).is_ok());
+    (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
+    thr.value().join();
+    keel::discard(keel::fs_remove_all(tmp_dir.as_ref()));
+}

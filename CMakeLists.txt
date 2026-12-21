@@ -110,6 +110,9 @@ add_library(numkit_ide_worker STATIC
     src/workspace/symbol_definition.cpp
     src/workspace/symbol_genpath_snapshot.cpp
     src/workspace/symbol_static_paths.cpp
+    src/workspace/hdf5_inspect_cache.cpp
+    src/workspace/hdf5_inspect_service.cpp
+    src/workspace/hdf5_inspect_tile.cpp
     src/workspace/var_mutation.cpp
     src/workspace/var_inspect_tile.cpp
     src/figure/figure_decimate_1d.cpp

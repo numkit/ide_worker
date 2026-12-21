@@ -260,6 +260,16 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
         const MutateVarRequest& mreq = dec.value();
         MutateVarResponse resp;
 
+        if (isHdf5InspectRoot(mreq.root_name.as_ref())) {
+            resp.ok = false;
+            resp.error_msg = keel::String::from("HDF5 files are read-only in the inspector");
+            auto f = encode_mutate_var_resp(req.request_id, resp);
+            if (f.is_ok()) {
+                keel::discard(channel.send(f.value()));
+            }
+            return true;
+        }
+
         if (mreq.kind == MutateKind::DeleteVar) {
             if (!engine_.removeVariable(mreq.root_name.as_ref())) {
                 resp.ok = false;
