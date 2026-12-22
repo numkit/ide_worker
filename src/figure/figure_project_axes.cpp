@@ -55,7 +55,8 @@ void projectStandardAxes(
             dst.pos_width = pv[2u];
             dst.pos_height = pv[3u];
         }
-        dst.pos_is_outer_slot = false;
+        const gfx::SubplotSlot sp = scene.subplotSlotOf(ax_id);
+        dst.pos_is_outer_slot = (sp.rows > 0 && sp.cols > 0 && sp.index > 0);
     }
 
     if (const gfx::NodeId tid = scene.decorationId(ax_id, gfx::DecorationSlot::Title); tid != gfx::kInvalidNodeId) {
