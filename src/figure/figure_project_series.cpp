@@ -206,6 +206,7 @@ bool projectAxesChildSeries(
         }
         case gfx::ClassId::Scatter: {
             ds.kind = WireChartKind::Scatter;
+            ds.line_style = WireLineStyle::None;
             if (ds.marker.empty()) ds.marker = keel::String::from("o");
             const Value xv = scene.getProperty(cid, "XData", mr);
             const Value yv = scene.getProperty(cid, "YData", mr);
@@ -219,7 +220,7 @@ bool projectAxesChildSeries(
             const FastVecReader xr = FastVecReader::fromValue(xv, yr.len);
             const FastVecReader zr = is3 ? FastVecReader::fromValue(zv) : FastVecReader{};
             decimateScatter2D(
-                xr, yr, zr, is3 || dst.polar, sv, cv,
+                xr, yr, zr, is3, !is3 && !dst.polar, sv, cv,
                 dst.x_lo, dst.x_hi,
                 ds.right_y_axis ? dst.y2_lo : dst.y_lo,
                 ds.right_y_axis ? dst.y2_hi : dst.y_hi,

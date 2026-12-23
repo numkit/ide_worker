@@ -217,6 +217,7 @@ void decimateScatter2D(
     const FastVecReader& yr,
     const FastVecReader& zr,
     bool is_3d,
+    bool clip_to_viewport,
     const Value& size_val,
     const Value& cdata_val,
     keel::f64 x_lo,

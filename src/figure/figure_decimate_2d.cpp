@@ -29,6 +29,7 @@ void decimateScatter2D(
     const FastVecReader& yr,
     const FastVecReader& zr,
     bool is_3d,
+    bool clip_to_viewport,
     const Value& size_val,
     const Value& cdata_val,
     keel::f64 x_lo,
@@ -51,11 +52,20 @@ void decimateScatter2D(
         }
     }
 
-    const bool rgb_cdata = cdata_val.isNumeric() && cdata_val.dims().rows() == n && cdata_val.dims().cols() == 3u && n > 1u;
-    const bool vec_cdata = !rgb_cdata && cdata_val.isNumeric() && cdata_val.numel() == n && !(cdata_val.dims().rows() == 1u && cdata_val.dims().cols() == 3u && n == 3u);
+    const bool single_rgb_cdata = cdata_val.isNumeric() && cdata_val.dims().rows() == 1u && cdata_val.dims().cols() == 3u;
+    const bool rgb_cdata = !single_rgb_cdata && cdata_val.isNumeric() && cdata_val.dims().rows() == n && cdata_val.dims().cols() == 3u;
+    const bool vec_cdata = !single_rgb_cdata && !rgb_cdata && cdata_val.isNumeric() && cdata_val.numel() == n;
     const FastVecReader cr = vec_cdata ? FastVecReader::fromValue(cdata_val) : FastVecReader{};
     keel::ArenaTemp cdata_scratch = keel::get_scratch();
     const keel::ArrayRef<keel::f64> rgb_cdv = rgb_cdata ? coerce::viewDouble(cdata_val, cdata_scratch) : keel::ArrayRef<keel::f64>{};
+    if (single_rgb_cdata) {
+        WireRgb singleRgb{};
+        if (extractWireRgb(cdata_val, singleRgb)) {
+            dst.color = singleRgb;
+            if (dst.marker_face_mode != WireColorMode::Fixed) dst.marker_face_color = singleRgb;
+            if (dst.marker_edge_mode != WireColorMode::Fixed) dst.marker_edge_color = singleRgb;
+        }
+    }
 
     constexpr keel::usize kExactScatterMax = 25000u;
     if (n <= kExactScatterMax) {
@@ -90,7 +100,7 @@ void decimateScatter2D(
 
     // First check how many points fall inside the current 2D view window
     keel::Array<keel::usize> vis_indices;
-    if (!is_3d && vx1 > vx0 && vy1 > vy0) {
+    if (clip_to_viewport && vx1 > vx0 && vy1 > vy0) {
         for (keel::usize i = 0u; i < n; ++i) {
             const keel::f64 xv = xr.at(i);
             const keel::f64 yv = yr.at(i);
@@ -121,7 +131,7 @@ void decimateScatter2D(
     if (rgb_cdata) dst.cdata_cols = 3u;
     else if (vec_cdata) dst.cdata_cols = 1u;
 
-    if (!is_3d && !vis_indices.empty() && vis_indices.size() <= kExactScatterMax) {
+    if (clip_to_viewport && !vis_indices.empty() && vis_indices.size() <= kExactScatterMax) {
         dst.x.reserve(vis_indices.size());
         dst.y.reserve(vis_indices.size());
         for (keel::usize k = 0u; k < vis_indices.size(); ++k) {
@@ -140,12 +150,13 @@ void decimateScatter2D(
     dst.x.reserve(kExactScatterMax);
     dst.y.reserve(kExactScatterMax);
 
-    const keel::usize stride = is_3d ? keel::max<keel::usize>(1u, n / kExactScatterMax) : 1u;
+    const keel::usize stride = !clip_to_viewport ? keel::max<keel::usize>(1u, n / kExactScatterMax) : 1u;
     for (keel::usize i = 0u; i < n; i += stride) {
         const keel::f64 xv = xr.at(i);
         const keel::f64 yv = yr.at(i);
         if (!keel::is_finite(xv) || !keel::is_finite(yv)) continue;
-        if (!is_3d) {
+        if (is_3d && !keel::is_finite(zr.at(i))) continue;
+        if (clip_to_viewport) {
             if (xv < vx0 || xv > vx1 || yv < vy0 || yv > vy1) continue;
             const keel::usize gx = keel::min<keel::usize>(kGridW - 1u, keel::as<keel::usize>(keel::max(0.0, (xv - vx0) * inv_dx)));
             const keel::usize gy = keel::min<keel::usize>(kGridH - 1u, keel::as<keel::usize>(keel::max(0.0, (yv - vy0) * inv_dy)));

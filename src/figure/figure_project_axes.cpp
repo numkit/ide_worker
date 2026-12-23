@@ -460,6 +460,44 @@ void projectStandardAxes(
             le.line_width = s.line_width;
             le.marker = s.marker.clone();
             le.label = keel::move(entry_lbl);
+            if (!le.is_patch) {
+                if (s.kind == WireChartKind::Scatter) {
+                    le.line_style = WireLineStyle::None;
+                }
+                if (!s.marker.empty()) {
+                    auto sampleScatterRgb = [&]() -> WireRgb {
+                        if (s.kind == WireChartKind::Scatter && s.cdata_cols == 3u && s.cdata.size() >= 3u) {
+                            return WireRgb(clampByte01(s.cdata[0u]), clampByte01(s.cdata[1u]), clampByte01(s.cdata[2u]));
+                        }
+                        if (s.kind == WireChartKind::Scatter && s.cdata_cols == 1u && !s.cdata.empty() && !dst.colormap_lut.empty()) {
+                            const keel::f64 span = (dst.c_hi > dst.c_lo) ? (dst.c_hi - dst.c_lo) : 1.0;
+                            const keel::f64 t = keel::clamp((s.cdata[0u] - dst.c_lo) / span, 0.0, 1.0);
+                            const keel::usize idx = keel::min<keel::usize>(
+                                dst.colormap_lut.size() - 1u,
+                                keel::as<keel::usize>(keel::round_i64(t * keel::as<keel::f64>(dst.colormap_lut.size() - 1u)))
+                            );
+                            return dst.colormap_lut[idx];
+                        }
+                        return s.color;
+                    };
+                    if (s.marker_face_mode == WireColorMode::None) {
+                        le.face_mode = WireColorMode::None;
+                    } else {
+                        le.face_mode = WireColorMode::Fixed;
+                        le.face_color = (s.marker_face_mode == WireColorMode::Fixed) ? s.marker_face_color : sampleScatterRgb();
+                    }
+                    if (s.kind == WireChartKind::Scatter) {
+                        if (s.marker_edge_mode == WireColorMode::Fixed) {
+                            le.color = s.marker_edge_color;
+                        } else if (s.marker_edge_mode == WireColorMode::None) {
+                            le.color = le.face_color;
+                            le.line_width = 0.0f;
+                        } else {
+                            le.color = sampleScatterRgb();
+                        }
+                    }
+                }
+            }
             dst.legend_entries.push_back(keel::move(le));
         }
     }

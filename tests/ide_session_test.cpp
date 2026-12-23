@@ -3558,3 +3558,74 @@ TEST(IdeSessionTest, Hdf5StreamingInspectorGroupsJsonCompoundAndHyperslabTiles)
     thr.value().join();
     keel::discard(keel::fs_remove_all(tmp_dir.as_ref()));
 }
+
+TEST(IdeSessionTest, PolarScatterProjectsPointsSizesAndCData)
+{
+    keel::ipc::ChannelOptions opts{};
+    opts.magic = kIdeMagic;
+    auto pair = keel::ipc::IpcChannel::create_pair(opts);
+    ASSERT_TRUE(pair.is_ok());
+    keel::ipc::IpcChannel client = keel::move(pair.value().first);
+    keel::ipc::IpcChannel server_ch = keel::move(pair.value().second);
+
+    IdeSession session;
+    auto thr = keel::Thread::spawn([&]() { (void)session.runBlocking(server_ch); });
+    ASSERT_TRUE(thr.is_ok());
+
+    keel::u32 req_id = 1u;
+    EvalRequest ereq;
+    ereq.code = keel::String::from(
+        "polarscatter([0, pi/2, pi, 3*pi/2], [20, 40, 60, 80], [25, 36, 49, 64], [10, 20, 30, 40], "
+        "'filled', 'MarkerEdgeColor', [0.15, 0.15, 0.15]); "
+        "hold on; "
+        "polarscatter([0.5, 1.5], [30, 70], 40, [0.85, 0.2, 0.1], 'filled', 'DisplayName', 'RedTargets'); "
+        "hold off; "
+        "rlim([0, 105]); "
+        "legend('show');"
+    );
+    ASSERT_TRUE(client.send(encode_eval_req(req_id, ereq).value()).is_ok());
+    auto em = waitForResponse(client, req_id++, IdeMsgType::EvalResp);
+    auto er = decode_eval_resp(em.reply.bytes());
+    ASSERT_TRUE(er.is_ok());
+    ASSERT_TRUE(er.value().ok);
+    ASSERT_TRUE(em.figure_list.has_value());
+    ASSERT_FALSE(em.figure_list->figures.empty());
+    const keel::i32 fig_id = em.figure_list->current_figure_id;
+
+    FigureViewRequest vreq;
+    vreq.fig_node_id = fig_id;
+    ASSERT_TRUE(client.send(encode_figure_view_req(req_id, vreq).value()).is_ok());
+    auto vmsg = waitForResponse(client, req_id++, IdeMsgType::FigureViewResp);
+    auto vr = decode_figure_view_resp(vmsg.reply.bytes());
+    ASSERT_TRUE(vr.is_ok());
+    ASSERT_EQ(vr.value().axes.size(), 1u);
+    const WireAxesData& ax = vr.value().axes[0u];
+    EXPECT_TRUE(ax.polar);
+    ASSERT_EQ(ax.series.size(), 2u);
+    const WireSeriesData& s = ax.series[0u];
+    EXPECT_EQ(s.kind, WireChartKind::Scatter);
+    EXPECT_FALSE(s.is_3d);
+    EXPECT_EQ(s.raw_point_count, 4u);
+    EXPECT_EQ(s.x.size(), 4u);
+    EXPECT_EQ(s.y.size(), 4u);
+    EXPECT_EQ(s.sizes.size(), 4u);
+    EXPECT_EQ(s.cdata.size(), 4u);
+    EXPECT_EQ(s.cdata_cols, 1u);
+    EXPECT_EQ(s.marker_edge_mode, WireColorMode::Fixed);
+
+    const WireSeriesData& s2 = ax.series[1u];
+    EXPECT_EQ(s2.kind, WireChartKind::Scatter);
+    EXPECT_EQ(s2.line_style, WireLineStyle::None);
+    EXPECT_GT(s2.color.r, 200u);
+    EXPECT_LT(s2.color.g, 70u);
+    EXPECT_LT(s2.color.b, 45u);
+    ASSERT_EQ(ax.legend_entries.size(), 2u);
+    const WireLegendEntry& le2 = ax.legend_entries[1u];
+    EXPECT_EQ(le2.line_style, WireLineStyle::None);
+    EXPECT_EQ(le2.face_mode, WireColorMode::Fixed);
+    EXPECT_GT(le2.face_color.r, 200u);
+
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::ShutdownReq), req_id).is_ok());
+    (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
+    thr.value().join();
+}
