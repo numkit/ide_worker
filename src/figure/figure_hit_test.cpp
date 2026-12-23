@@ -42,6 +42,39 @@ FigureHitTestResponse handleFigureHitTest(
     const keel::f64 qnx = normCoord(req.query_x, req.x_lo, req.x_hi, req.x_log);
     if (!keel::is_finite(qnx)) return resp;
 
+    keel::Array<WireRgb> ax_lut;
+    keel::String ax_cmap_name;
+    bool ax_cmap_rev = false;
+    keel::f64 ax_clo = 0.0;
+    keel::f64 ax_chi = 1.0;
+    bool has_ax_lut = false;
+    auto ensureAxLut = [&](bool is_heatmap) {
+        if (has_ax_lut) return;
+        has_ax_lut = true;
+        worker_detail::buildColormapLut256(scene, req.axes_node_id, scene.containingFigure(req.axes_node_id), mr, ax_lut, ax_cmap_name, ax_cmap_rev);
+        const keel::StringRef cprop = is_heatmap ? "ColorLimits" : "CLim";
+        if (scene.hasProperty(req.axes_node_id, cprop)) {
+            const Value cl = scene.getProperty(req.axes_node_id, cprop, mr);
+            if (cl.isNumeric() && cl.numel() >= 2u) {
+                keel::ArenaTemp sc = keel::get_scratch(mr);
+                const keel::ArrayRef<keel::f64> clv = coerce::viewDouble(cl, sc);
+                if (clv.size() >= 2u && keel::is_finite(clv[0u]) && keel::is_finite(clv[1u]) && clv[1u] > clv[0u]) {
+                    ax_clo = clv[0u];
+                    ax_chi = clv[1u];
+                }
+            }
+        }
+    };
+    auto sampleWireLut = [&](keel::f64 val, WireRgb fallback) noexcept -> WireRgb {
+        if (ax_lut.empty() || !keel::is_finite(val) || !(ax_chi > ax_clo)) return fallback;
+        const keel::f64 t = keel::clamp((val - ax_clo) / (ax_chi - ax_clo), 0.0, 1.0);
+        const keel::usize idx = keel::min<keel::usize>(
+            ax_lut.size() - 1u,
+            keel::as<keel::usize>(keel::round_i64(t * keel::as<keel::f64>(ax_lut.size() - 1u)))
+        );
+        return ax_lut[idx];
+    };
+
     // Special case: HeatmapChart cell hit-test
     if (scene.classOf(req.axes_node_id) == gfx::ClassId::HeatmapChart) {
         const Value cd = scene.hasProperty(req.axes_node_id, "ColorData")
@@ -50,6 +83,7 @@ FigureHitTestResponse handleFigureHitTest(
         const keel::usize rows = cd.dims().rows();
         const keel::usize cols = cd.dims().cols();
         if (rows > 0u && cols > 0u) {
+            ensureAxLut(true);
             const keel::i64 ci = keel::clamp<keel::i64>(keel::round_i64(req.query_x) - 1, 0, keel::as<keel::i64>(cols) - 1);
             const keel::i64 ri = keel::clamp<keel::i64>(keel::round_i64(req.query_y) - 1, 0, keel::as<keel::i64>(rows) - 1);
             const keel::usize r = keel::as<keel::usize>(ri);
@@ -63,6 +97,7 @@ FigureHitTestResponse handleFigureHitTest(
             resp.exact_y = keel::as<keel::f64>(r + 1u);
             resp.exact_c = cdv[r + c * rows];
             resp.has_c = true;
+            resp.series_color = sampleWireLut(resp.exact_c, WireRgb{0u, 114u, 189u});
             resp.series_label = keel::String::from("Heatmap");
         }
         return resp;
@@ -160,8 +195,10 @@ FigureHitTestResponse handleFigureHitTest(
                             img_fallback.series_label = slbl.clone();
                         }
                     } else {
+                        ensureAxLut(false);
                         img_fallback.exact_c = elemAsDouble(cd, r + c * rows);
                         img_fallback.has_c = true;
+                        img_fallback.series_color = sampleWireLut(img_fallback.exact_c, scol);
                         img_fallback.series_label = slbl.empty() ? keel::String::from("Image") : slbl.clone();
                     }
                 }
@@ -178,6 +215,7 @@ FigureHitTestResponse handleFigureHitTest(
             }
             const bool is_interp = (fcm == WireColorMode::Interp);
             const bool is_fixed = (fcm == WireColorMode::Fixed);
+            if (!is_fixed) ensureAxLut(false);
 
             const Value zv = scene.getProperty(cid, "ZData", mr);
             const Value xv = scene.getProperty(cid, "XData", mr);
@@ -240,12 +278,26 @@ FigureHitTestResponse handleFigureHitTest(
                         !keel::is_finite(x10) || !keel::is_finite(y10) || !keel::is_finite(z10)) {
                         return false;
                     }
-                    const keel::f64 minX = keel::min(keel::min(x00, x01), keel::min(x11, x10));
-                    const keel::f64 maxX = keel::max(keel::max(x00, x01), keel::max(x11, x10));
-                    if (req.query_x < minX || req.query_x > maxX) return false;
-                    const keel::f64 minY = keel::min(keel::min(y00, y01), keel::min(y11, y10));
-                    const keel::f64 maxY = keel::max(keel::max(y00, y01), keel::max(y11, y10));
-                    if (req.query_y < minY || req.query_y > maxY) return false;
+                    const keel::f64 nx00 = normCoord(x00, req.x_lo, req.x_hi, req.x_log);
+                    const keel::f64 ny00 = normCoord(y00, y_lo, y_hi, y_log);
+                    const keel::f64 nx01 = normCoord(x01, req.x_lo, req.x_hi, req.x_log);
+                    const keel::f64 ny01 = normCoord(y01, y_lo, y_hi, y_log);
+                    const keel::f64 nx11 = normCoord(x11, req.x_lo, req.x_hi, req.x_log);
+                    const keel::f64 ny11 = normCoord(y11, y_lo, y_hi, y_log);
+                    const keel::f64 nx10 = normCoord(x10, req.x_lo, req.x_hi, req.x_log);
+                    const keel::f64 ny10 = normCoord(y10, y_lo, y_hi, y_log);
+                    if (!keel::is_finite(nx00) || !keel::is_finite(ny00) ||
+                        !keel::is_finite(nx01) || !keel::is_finite(ny01) ||
+                        !keel::is_finite(nx11) || !keel::is_finite(ny11) ||
+                        !keel::is_finite(nx10) || !keel::is_finite(ny10)) {
+                        return false;
+                    }
+                    const keel::f64 minNX = keel::min(keel::min(nx00, nx01), keel::min(nx11, nx10));
+                    const keel::f64 maxNX = keel::max(keel::max(nx00, nx01), keel::max(nx11, nx10));
+                    if (qnx < minNX || qnx > maxNX) return false;
+                    const keel::f64 minNY = keel::min(keel::min(ny00, ny01), keel::min(ny11, ny10));
+                    const keel::f64 maxNY = keel::max(keel::max(ny00, ny01), keel::max(ny11, ny10));
+                    if (qny < minNY || qny > maxNY) return false;
 
                     const keel::f64 c00 = surfC(r, c);
                     const keel::f64 c01 = surfC(r, c + 1u);
@@ -263,10 +315,10 @@ FigureHitTestResponse handleFigureHitTest(
                     keel::f64 w0 = 0.0, w1 = 0.0, w2 = 0.0;
                     keel::f64 hitC = c00;
                     bool inCell = false;
-                    if (pointInTri(req.query_x, req.query_y, x00, y00, x01, y01, x11, y11, w0, w1, w2)) {
+                    if (pointInTri(qnx, qny, nx00, ny00, nx01, ny01, nx11, ny11, w0, w1, w2)) {
                         inCell = true;
                         if (is_interp) hitC = w0 * c00 + w1 * c01 + w2 * c11;
-                    } else if (pointInTri(req.query_x, req.query_y, x00, y00, x11, y11, x10, y10, w0, w1, w2)) {
+                    } else if (pointInTri(qnx, qny, nx00, ny00, nx11, ny11, nx10, ny10, w0, w1, w2)) {
                         inCell = true;
                         if (is_interp) hitC = w0 * c00 + w1 * c11 + w2 * c10;
                     }
@@ -274,14 +326,14 @@ FigureHitTestResponse handleFigureHitTest(
 
                     const keel::usize cornerR[4] = {r, r, r + 1u, r + 1u};
                     const keel::usize cornerC[4] = {c, c + 1u, c + 1u, c};
-                    const keel::f64 cornerX[4] = {x00, x01, x11, x10};
-                    const keel::f64 cornerY[4] = {y00, y01, y11, y10};
+                    const keel::f64 cornerNX[4] = {nx00, nx01, nx11, nx10};
+                    const keel::f64 cornerNY[4] = {ny00, ny01, ny11, ny10};
                     keel::usize nearI = 0u;
-                    keel::f64 nearD2 = (req.query_x - cornerX[0]) * (req.query_x - cornerX[0]) +
-                                       (req.query_y - cornerY[0]) * (req.query_y - cornerY[0]);
+                    keel::f64 nearD2 = (qnx - cornerNX[0]) * (qnx - cornerNX[0]) +
+                                       (qny - cornerNY[0]) * (qny - cornerNY[0]);
                     for (keel::usize k = 1u; k < 4u; ++k) {
-                        const keel::f64 d2 = (req.query_x - cornerX[k]) * (req.query_x - cornerX[k]) +
-                                             (req.query_y - cornerY[k]) * (req.query_y - cornerY[k]);
+                        const keel::f64 d2 = (qnx - cornerNX[k]) * (qnx - cornerNX[k]) +
+                                             (qny - cornerNY[k]) * (qny - cornerNY[k]);
                         if (d2 < nearD2) {
                             nearD2 = d2;
                             nearI = k;
@@ -298,7 +350,13 @@ FigureHitTestResponse handleFigureHitTest(
                     img_fallback.has_c = !is_fixed && keel::is_finite(hitC);
                     img_fallback.exact_c = img_fallback.has_c ? hitC : 0.0;
                     img_fallback.right_y_axis = right_y;
-                    img_fallback.series_color = is_fixed ? fcol : scol;
+                    if (is_fixed) {
+                        img_fallback.series_color = fcol;
+                    } else if (img_fallback.has_c) {
+                        img_fallback.series_color = sampleWireLut(hitC, scol);
+                    } else {
+                        img_fallback.series_color = scol;
+                    }
                     img_fallback.series_label = slbl.empty() ? keel::String::from("Surface") : slbl.clone();
                     return true;
                 };

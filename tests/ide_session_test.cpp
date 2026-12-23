@@ -984,9 +984,11 @@ TEST(IdeSessionTest, FigureLodHitTestInteractAndExport)
         auto vr = decode_figure_view_resp(msg.reply.bytes());
         ASSERT_TRUE(vr.is_ok());
         const WireSeriesData& s = vr.value().axes[0u].series[0u];
-        EXPECT_FALSE(s.decimated);
-        EXPECT_LE(s.x.size(), 56u);
-        EXPECT_GE(s.x.size(), 50u);
+        EXPECT_TRUE(s.decimated);
+        ASSERT_GE(s.x.size(), 50u);
+        EXPECT_LE(s.x.size(), 160u);
+        EXPECT_LE(s.x.front(), 2500080.0);
+        EXPECT_GE(s.x.back(), 2500170.0);
     }
 
     // 4. Exact Hit-Test on 5,000,000-point curve finds sample #2500122 (MATLAB 1-based 2500123)
@@ -3857,6 +3859,121 @@ TEST(IdeSessionTest, GraphicsStress1MScriptEndToEnd)
             EXPECT_TRUE(saw345k) << "Fig 5 345678 Hz spur dropped";
         }
     }
+
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::ShutdownReq), req_id).is_ok());
+    (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
+    thr.value().join();
+}
+
+TEST(IdeSessionTest, LinkedLinePrefetchAndGrid2DCacheInvalidation)
+{
+    keel::ipc::ChannelOptions opts{};
+    opts.magic = kIdeMagic;
+    auto pair = keel::ipc::IpcChannel::create_pair(opts);
+    ASSERT_TRUE(pair.is_ok());
+    keel::ipc::IpcChannel client = keel::move(pair.value().first);
+    keel::ipc::IpcChannel server_ch = keel::move(pair.value().second);
+
+    IdeSession session;
+    auto thr = keel::Thread::spawn([&]() { (void)session.runBlocking(server_ch); });
+    ASSERT_TRUE(thr.is_ok());
+
+    keel::u32 req_id = 1u;
+    EvalRequest ereq;
+    ereq.code = keel::String::from(
+        "t = linspace(0, 10, 100000);\n"
+        "y = sin(2*pi*t);\n"
+        "figure('Name', 'CacheTest');\n"
+        "ax1 = subplot(2,1,1); plot(ax1, t, y); xlim(ax1, [0, 10]);\n"
+        "xg = linspace(0, 10, 600);\n"
+        "yg = linspace(0, 10, 600);\n"
+        "Z = zeros(600, 600) + 1.0;\n"
+        "ax2 = subplot(2,1,2); hS = pcolor(ax2, xg, yg, Z); shading(ax2, 'flat');\n"
+        "linkaxes([ax1, ax2], 'x');\n"
+    );
+    ASSERT_TRUE(client.send(encode_eval_req(req_id, ereq).value()).is_ok());
+    auto em = waitForResponse(client, req_id++, IdeMsgType::EvalResp, 30000ULL);
+    auto er = decode_eval_resp(em.reply.bytes());
+    ASSERT_TRUE(er.is_ok());
+    ASSERT_TRUE(er.value().ok) << er.value().error_msg.c_str();
+    ASSERT_TRUE(em.figure_list.has_value());
+    ASSERT_EQ(em.figure_list->figures.size(), 1u);
+
+    const keel::i32 fig_id = em.figure_list->figures[0u].node_id;
+
+    // Fetch zoomed [xlo, xhi] view
+    auto fetchView = [&](keel::f64 xlo, keel::f64 xhi) -> FigureViewResponse {
+        FigureViewRequest vreq;
+        vreq.fig_node_id = fig_id;
+        vreq.viewport_w_px = 1280u;
+        vreq.viewport_h_px = 720u;
+        EXPECT_TRUE(client.send(encode_figure_view_req(req_id, vreq).value()).is_ok());
+        auto vm = waitForResponse(client, req_id++, IdeMsgType::FigureViewResp, 15000ULL);
+        auto vr = decode_figure_view_resp(vm.reply.bytes());
+        EXPECT_TRUE(vr.is_ok() && vr.value().ok);
+        FigureViewResponse base = keel::move(vr.value());
+        if (base.axes.size() >= 2u) {
+            FigureViewRequest zreq;
+            zreq.fig_node_id = fig_id;
+            zreq.viewport_w_px = 1280u;
+            zreq.viewport_h_px = 720u;
+            WireAxesViewOverride ov1;
+            ov1.axes_node_id = base.axes[0u].node_id;
+            ov1.plot_width_px = 1000u;
+            ov1.has_xlim = true; ov1.x_lo = xlo; ov1.x_hi = xhi;
+            WireAxesViewOverride ov2;
+            ov2.axes_node_id = base.axes[1u].node_id;
+            ov2.plot_width_px = 1000u;
+            ov2.has_xlim = true; ov2.x_lo = xlo; ov2.x_hi = xhi;
+            zreq.overrides.push_back(ov1);
+            zreq.overrides.push_back(ov2);
+            EXPECT_TRUE(client.send(encode_figure_view_req(req_id, zreq).value()).is_ok());
+            auto zm = waitForResponse(client, req_id++, IdeMsgType::FigureViewResp, 15000ULL);
+            auto zr = decode_figure_view_resp(zm.reply.bytes());
+            EXPECT_TRUE(zr.is_ok() && zr.value().ok);
+            return keel::move(zr.value());
+        }
+        return base;
+    };
+
+    const FigureViewResponse v1 = fetchView(3.10, 4.10);
+    ASSERT_GE(v1.axes.size(), 2u);
+    ASSERT_FALSE(v1.axes[0u].series.empty());
+    ASSERT_FALSE(v1.axes[1u].series.empty());
+    // 1D Line must include +/-50% prefetch margin on both sides of [3.10, 4.10]
+    const auto& line1 = v1.axes[0u].series[0u];
+    ASSERT_GE(line1.x.size(), 2u);
+    EXPECT_LE(line1.x.front(), 2.65);
+    EXPECT_GE(line1.x.back(), 4.60);
+    EXPECT_TRUE(line1.decimated);
+
+    // Deep zoom (< 1000 samples) must still report decimated=true
+    const FigureViewResponse vDeep = fetchView(3.50, 3.51);
+    ASSERT_GE(vDeep.axes.size(), 2u);
+    ASSERT_FALSE(vDeep.axes[0u].series.empty());
+    EXPECT_TRUE(vDeep.axes[0u].series[0u].decimated);
+
+    // Repeated intra-tile pan returns consistent 2D Surface tile values (from cache)
+    const FigureViewResponse v2 = fetchView(3.35, 4.35);
+    ASSERT_GE(v2.axes.size(), 2u);
+    ASSERT_FALSE(v2.axes[1u].series.empty());
+    EXPECT_EQ(v2.axes[1u].series[0u].cdata.size(), v1.axes[1u].series[0u].cdata.size());
+    ASSERT_FALSE(v2.axes[1u].series[0u].cdata.empty());
+    EXPECT_NEAR(v2.axes[1u].series[0u].cdata[0u], 1.0, 1e-9);
+
+    // Mutate CData via set(hS, 'CData', ...) -> 2D cache must invalidate and return 5.0
+    EvalRequest mreq;
+    mreq.code = keel::String::from("set(hS, 'CData', zeros(600, 600) + 5.0);");
+    ASSERT_TRUE(client.send(encode_eval_req(req_id, mreq).value()).is_ok());
+    auto mm = waitForResponse(client, req_id++, IdeMsgType::EvalResp, 15000ULL);
+    auto mr = decode_eval_resp(mm.reply.bytes());
+    ASSERT_TRUE(mr.is_ok() && mr.value().ok);
+
+    const FigureViewResponse v3 = fetchView(3.35, 4.35);
+    ASSERT_GE(v3.axes.size(), 2u);
+    ASSERT_FALSE(v3.axes[1u].series.empty());
+    ASSERT_FALSE(v3.axes[1u].series[0u].cdata.empty());
+    EXPECT_NEAR(v3.axes[1u].series[0u].cdata[0u], 5.0, 1e-9);
 
     ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::ShutdownReq), req_id).is_ok());
     (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);

@@ -158,6 +158,14 @@ void captureSeriesColorBaselineForNode(const gfx::GraphicsScene& scene, gfx::Nod
 void collectAxesDataChildren(const gfx::GraphicsScene& scene, gfx::NodeId ax_id, keel::Array<gfx::NodeId>& out);
 void stampFigureUiState(const gfx::GraphicsScene& scene, FigureRegEntry& fe) noexcept;
 bool sameLimitPair(const Value& a, const Value& b, keel::Allocator* mr);
+void syncLinkedAutoLimitsAfterReset(
+    gfx::GraphicsScene& scene,
+    gfx::NodeId fig_id,
+    gfx::NodeId ax_id,
+    bool reset_x,
+    bool reset_y,
+    keel::Allocator* mr
+);
 void stampAxesUiState(const gfx::GraphicsScene& scene, AxesRegEntry& ae, keel::Allocator* mr);
 void refreshAxesBaselineLimitsAndDecorations(const gfx::GraphicsScene& scene, AxesRegEntry& ae, keel::Allocator* mr);
 void captureFigureBaselineIfNeeded(const gfx::GraphicsScene& scene, gfx::NodeId fig_id, keel::Allocator* mr);

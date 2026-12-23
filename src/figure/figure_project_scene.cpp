@@ -106,7 +106,7 @@ void projectHeatmapAxes(
     ds.node_id = hm_id;
     ds.kind = WireChartKind::Heatmap;
     ds.visible = true;
-    extractGrid2DDownsampled(Value(), Value(), cd, Value(), 512u, ds);
+    extractGrid2DDownsampled(Value(), Value(), cd, Value(), 512u, ds, false, false, false, 1.0, 0.0, 1.0, 0.0, &scene, hm_id);
 
     keel::f64 clo = ds.c_min;
     keel::f64 chi = ds.c_max;
@@ -365,6 +365,46 @@ FigureViewResponse buildFigureViewResponse(
                 else an.valign = 1u;
             }
             resp.annotations.push_back(keel::move(an));
+        }
+    }
+
+    for (keel::usize i = 0u; i < resp.axes.size(); ++i) {
+        if (resp.axes[i].polar || resp.axes[i].link_group_id < 0) continue;
+        if (resp.axes[i].link_x) {
+            bool valid = false;
+            keel::f64 u_lo = 0.0;
+            keel::f64 u_hi = 0.0;
+            for (keel::usize j = 0u; j < resp.axes.size(); ++j) {
+                if (resp.axes[j].polar || resp.axes[j].link_group_id != resp.axes[i].link_group_id || !resp.axes[j].link_x) continue;
+                const keel::f64 a_lo = resp.axes[j].auto_x_lo;
+                const keel::f64 a_hi = resp.axes[j].auto_x_hi;
+                if (!keel::is_finite(a_lo) || !keel::is_finite(a_hi) || !(a_hi > a_lo)) continue;
+                if (resp.axes[i].x_log && !(a_lo > 0.0)) continue;
+                if (!valid) { u_lo = a_lo; u_hi = a_hi; valid = true; }
+                else { u_lo = keel::min(u_lo, a_lo); u_hi = keel::max(u_hi, a_hi); }
+            }
+            if (valid && u_hi > u_lo) {
+                resp.axes[i].auto_x_lo = u_lo;
+                resp.axes[i].auto_x_hi = u_hi;
+            }
+        }
+        if (resp.axes[i].link_y) {
+            bool valid = false;
+            keel::f64 u_lo = 0.0;
+            keel::f64 u_hi = 0.0;
+            for (keel::usize j = 0u; j < resp.axes.size(); ++j) {
+                if (resp.axes[j].polar || resp.axes[j].link_group_id != resp.axes[i].link_group_id || !resp.axes[j].link_y) continue;
+                const keel::f64 a_lo = resp.axes[j].auto_y_lo;
+                const keel::f64 a_hi = resp.axes[j].auto_y_hi;
+                if (!keel::is_finite(a_lo) || !keel::is_finite(a_hi) || !(a_hi > a_lo)) continue;
+                if (resp.axes[i].y_log && !(a_lo > 0.0)) continue;
+                if (!valid) { u_lo = a_lo; u_hi = a_hi; valid = true; }
+                else { u_lo = keel::min(u_lo, a_lo); u_hi = keel::max(u_hi, a_hi); }
+            }
+            if (valid && u_hi > u_lo) {
+                resp.axes[i].auto_y_lo = u_lo;
+                resp.axes[i].auto_y_hi = u_hi;
+            }
         }
     }
 

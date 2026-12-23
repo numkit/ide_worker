@@ -65,6 +65,7 @@ void pruneStaleEntries(const gfx::GraphicsScene& scene) {
             ++i;
         }
     }
+    pruneGrid2DCacheForScene(scene);
 }
 
 FigureRegEntry* findFigureEntry(const gfx::GraphicsScene& scene, gfx::NodeId fig_id) noexcept {

@@ -37,6 +37,7 @@ void projectStandardAxes(
     dst.node_id = ax_id;
     dst.polar = (scene.classOf(ax_id) == gfx::ClassId::PolarAxes);
     dst.visible = !eqNoCase(propStr(scene, ax_id, "Visible", mr).as_ref(), "off");
+    keel::discard(scene.tryGetAxisLinkInfo(ax_id, dst.link_group_id, dst.link_x, dst.link_y));
 
     keel::f64 base_pos[4] = {0.0, 0.0, 0.0, 0.0};
     if (scene.tryGetBasePosition(ax_id, base_pos) && base_pos[2] > 0.0 && base_pos[3] > 0.0) {

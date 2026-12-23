@@ -433,15 +433,63 @@ void decimateSeries1DM4(
     const keel::usize n = keel::min(xr.len, yr.len);
     if (n == 0u) return;
 
-    const keel::usize target_buckets = keel::as<keel::usize>(keel::clamp<keel::u32>(plot_width_px * 2u, 600u, 4096u));
-    const keel::usize exact_threshold = target_buckets * 4u;
+    const keel::usize vis_buckets = keel::as<keel::usize>(keel::clamp<keel::u32>(plot_width_px, 600u, 2400u));
+    keel::usize target_buckets = vis_buckets;
 
     const bool monotonic_x = clip_to_xlim && (x_hi > x_lo) && checkNonDecreasingX(xr, n);
+    keel::f64 eff_x_lo = x_lo;
+    keel::f64 eff_x_hi = x_hi;
     keel::usize i_start = 0u;
     keel::usize i_end = n;
     if (monotonic_x) {
-        const keel::usize lb = lowerBoundX(xr, n, x_lo);
-        const keel::usize ub = upperBoundX(xr, n, x_hi);
+        if (n >= 2u) {
+            const keel::f64 d_lo = xr.at(0u);
+            const keel::f64 d_hi = xr.at(n - 1u);
+            if (keel::is_finite(d_lo) && keel::is_finite(d_hi) && (d_hi > d_lo) &&
+                keel::is_finite(x_lo) && keel::is_finite(x_hi) && (x_hi > x_lo) &&
+                (!x_log || (d_hi > 0.0 && x_hi > 0.0))) {
+                const keel::f64 s_d_lo = x_log ? keel::max(1e-300, d_lo) : d_lo;
+                const keel::f64 s_d_hi = x_log ? keel::max(s_d_lo, d_hi) : d_hi;
+                const keel::f64 s_v_lo = x_log ? keel::max(s_d_lo, x_lo) : x_lo;
+                const keel::f64 s_v_hi = x_log ? keel::max(s_v_lo, x_hi) : x_hi;
+                const keel::f64 u_d_lo = x_log ? keel::log10(s_d_lo) : s_d_lo;
+                const keel::f64 u_d_hi = x_log ? keel::log10(s_d_hi) : s_d_hi;
+                const keel::f64 u_total = u_d_hi - u_d_lo;
+                const keel::f64 u_lo = x_log ? keel::log10(s_v_lo) : s_v_lo;
+                const keel::f64 u_hi = x_log ? keel::log10(s_v_hi) : s_v_hi;
+                const keel::f64 u_span = u_hi - u_lo;
+                if (u_total > 1e-12 && u_span > 0.0 && keel::is_finite(u_total) && keel::is_finite(u_span)) {
+                    if (u_span >= 0.75 * u_total) {
+                        eff_x_lo = d_lo;
+                        eff_x_hi = d_hi;
+                        const keel::f64 ratio = keel::clamp(u_total / u_span, 1.0, 1.5);
+                        target_buckets = keel::clamp<keel::usize>(
+                            keel::as<keel::usize>(keel::round_i64(keel::as<keel::f64>(vis_buckets) * ratio)),
+                            vis_buckets,
+                            6000u
+                        );
+                    } else {
+                        const keel::f64 step = keel::pow(2.0, keel::floor(keel::log2(u_span) + 1e-9)) * 0.5;
+                        if (step > 0.0 && keel::is_finite(step)) {
+                            const keel::f64 q_u_lo = keel::clamp(keel::floor((u_lo - 0.5 * u_span) / step) * step, u_d_lo, u_d_hi);
+                            const keel::f64 q_u_hi = keel::clamp(keel::ceil((u_hi + 0.5 * u_span) / step) * step, q_u_lo, u_d_hi);
+                            if (q_u_hi > q_u_lo) {
+                                eff_x_lo = x_log ? keel::pow(10.0, q_u_lo) : q_u_lo;
+                                eff_x_hi = x_log ? keel::pow(10.0, q_u_hi) : q_u_hi;
+                                const keel::f64 ratio = keel::clamp((q_u_hi - q_u_lo) / u_span, 1.0, 3.0);
+                                target_buckets = keel::clamp<keel::usize>(
+                                    keel::as<keel::usize>(keel::round_i64(keel::as<keel::f64>(vis_buckets) * ratio)),
+                                    vis_buckets,
+                                    6000u
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        const keel::usize lb = lowerBoundX(xr, n, eff_x_lo);
+        const keel::usize ub = upperBoundX(xr, n, eff_x_hi);
         i_start = (lb > 0u) ? (lb - 1u) : 0u;
         i_end = keel::min(n, ub + 1u);
         if (x_log && i_start < i_end && xr.at(i_start) <= 0.0) {
@@ -452,8 +500,10 @@ void decimateSeries1DM4(
         }
     }
 
+    const keel::usize exact_threshold = target_buckets * 2u;
     const keel::usize span_len = i_end - i_start;
     if (span_len <= exact_threshold) {
+        out_decimated = (span_len < n);
         out_x.resize(span_len);
         out_y.resize(span_len);
         for (keel::usize k = 0u; k < span_len; ++k) {
@@ -485,8 +535,8 @@ void decimateSeries1DM4(
     if (use_log_buckets) {
         const keel::f64 b0_x_raw = xr.at(i_start);
         const keel::f64 b1_x_raw = xr.at(i_end - 1u);
-        const keel::f64 x0 = keel::max(1e-300, (x_lo > 0.0) ? keel::max(x_lo, b0_x_raw) : b0_x_raw);
-        const keel::f64 x1 = keel::max(x0 * (1.0 + 1e-12), (x_hi > x0) ? keel::min(x_hi, b1_x_raw) : b1_x_raw);
+        const keel::f64 x0 = keel::max(1e-300, (eff_x_lo > 0.0) ? keel::max(eff_x_lo, b0_x_raw) : b0_x_raw);
+        const keel::f64 x1 = keel::max(x0 * (1.0 + 1e-12), (eff_x_hi > x0) ? keel::min(eff_x_hi, b1_x_raw) : b1_x_raw);
         log_lo = keel::log10(x0);
         dlog = (keel::log10(x1) - log_lo) / keel::as<keel::f64>(num_buckets);
     }

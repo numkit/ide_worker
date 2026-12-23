@@ -534,7 +534,19 @@ bool projectAxesChildSeries(
             const Value yv = scene.getProperty(cid, "YData", mr);
             const Value zv = scene.getProperty(cid, "ZData", mr);
             const Value cv = scene.hasProperty(cid, "CData") ? scene.getProperty(cid, "CData", mr) : Value();
-            extractGrid2DDownsampled(xv, yv, zv, cv, dst.is_3d ? 180u : 362u, ds);
+            const bool y_log_eff = ds.right_y_axis ? dst.y2_log : dst.y_log;
+            const keel::f64 y_lo_eff = ds.right_y_axis ? dst.y2_lo : dst.y_lo;
+            const keel::f64 y_hi_eff = ds.right_y_axis ? dst.y2_hi : dst.y_hi;
+            extractGrid2DDownsampled(
+                xv, yv, zv, cv,
+                dst.is_3d ? 180u : 362u,
+                ds,
+                dst.x_log, y_log_eff,
+                !dst.is_3d,
+                dst.x_lo, dst.x_hi,
+                y_lo_eff, y_hi_eff,
+                &scene, cid
+            );
             if (!auto_clim_set && ds.c_max > ds.c_min) {
                 dst.c_lo = ds.c_min;
                 dst.c_hi = ds.c_max;
@@ -547,7 +559,7 @@ bool projectAxesChildSeries(
             const Value xv = scene.getProperty(cid, "XData", mr);
             const Value yv = scene.getProperty(cid, "YData", mr);
             const Value zv = scene.getProperty(cid, "ZData", mr);
-            extractGrid2DDownsampled(xv, yv, zv, Value(), 256u, ds);
+            extractGrid2DDownsampled(xv, yv, zv, Value(), 256u, ds, false, false, false, 1.0, 0.0, 1.0, 0.0, &scene, cid);
             if (scene.hasProperty(cid, "LevelList")) {
                 ds.aux1 = extractVec1D(scene.getProperty(cid, "LevelList", mr));
             }

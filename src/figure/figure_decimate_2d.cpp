@@ -276,13 +276,389 @@ void computeBoxSummaries(
     }
 }
 
+namespace {
+
+enum class MonoDir : keel::u8 {
+    None = 0u,
+    Asc = 1u,
+    Desc = 2u,
+};
+
+[[nodiscard]] MonoDir detectMonotonic1D(keel::ArrayRef<keel::f64> coords, keel::usize count) noexcept {
+    if (coords.size() < count || count < 2u) return MonoDir::None;
+    for (keel::usize i = 0u; i < count; ++i) {
+        if (!keel::is_finite(coords[i])) return MonoDir::None;
+    }
+    const bool tryAsc = (coords[count - 1u] >= coords[0u]);
+    if (tryAsc) {
+        for (keel::usize i = 1u; i < count; ++i) {
+            if (coords[i] < coords[i - 1u]) return MonoDir::None;
+        }
+        return MonoDir::Asc;
+    }
+    for (keel::usize i = 1u; i < count; ++i) {
+        if (coords[i] > coords[i - 1u]) return MonoDir::None;
+    }
+    return MonoDir::Desc;
+}
+
+[[nodiscard]] inline keel::f64 coordAsc(
+    keel::ArrayRef<keel::f64> coords,
+    keel::usize count,
+    MonoDir dir,
+    keel::usize ascIdx
+) noexcept {
+    return (dir == MonoDir::Desc) ? coords[count - 1u - ascIdx] : coords[ascIdx];
+}
+
+[[nodiscard]] keel::usize lowerBoundAsc(
+    keel::ArrayRef<keel::f64> coords,
+    keel::usize count,
+    MonoDir dir,
+    keel::usize lo,
+    keel::usize hi,
+    keel::f64 target
+) noexcept {
+    while (lo < hi) {
+        const keel::usize mid = lo + (hi - lo) / 2u;
+        if (coordAsc(coords, count, dir, mid) < target) lo = mid + 1u;
+        else hi = mid;
+    }
+    return lo;
+}
+
+[[nodiscard]] keel::usize upperBoundAsc(
+    keel::ArrayRef<keel::f64> coords,
+    keel::usize count,
+    MonoDir dir,
+    keel::usize lo,
+    keel::usize hi,
+    keel::f64 target
+) noexcept {
+    while (lo < hi) {
+        const keel::usize mid = lo + (hi - lo) / 2u;
+        if (coordAsc(coords, count, dir, mid) <= target) lo = mid + 1u;
+        else hi = mid;
+    }
+    return lo;
+}
+
+void computeQuantizedAxisWindow(
+    keel::ArrayRef<keel::f64> coords,
+    keel::usize count,
+    MonoDir dir,
+    bool isLog,
+    keel::f64 limLo,
+    keel::f64 limHi,
+    keel::usize& outStart,
+    keel::usize& outEnd
+) noexcept {
+    outStart = 0u;
+    outEnd = count;
+    if (dir == MonoDir::None || count < 8u || !keel::is_finite(limLo) || !keel::is_finite(limHi) || !(limHi > limLo)) {
+        return;
+    }
+    if (isLog && !(limHi > 0.0)) {
+        return;
+    }
+
+    keel::usize firstValidIdx = 0u;
+    if (isLog) {
+        firstValidIdx = upperBoundAsc(coords, count, dir, 0u, count, 0.0);
+        if (firstValidIdx >= count) return;
+    }
+    const keel::f64 firstCoord = coordAsc(coords, count, dir, firstValidIdx);
+    const keel::f64 lastCoord = coordAsc(coords, count, dir, count - 1u);
+    if (isLog && !(lastCoord > firstCoord)) return;
+
+    const keel::f64 uDataMin = isLog ? keel::log10(firstCoord) : firstCoord;
+    const keel::f64 uDataMax = isLog ? keel::log10(lastCoord) : lastCoord;
+    const keel::f64 uTotal = uDataMax - uDataMin;
+    if (!(uTotal > 1e-12)) return;
+
+    const keel::f64 uLo = isLog ? keel::log10(keel::max(firstCoord, keel::max(1e-300, limLo))) : limLo;
+    const keel::f64 uHi = isLog ? keel::log10(keel::max(1e-300, limHi)) : limHi;
+    const keel::f64 uSpan = uHi - uLo;
+    if (!(uSpan > 0.0) || uSpan >= 0.75 * uTotal) return;
+
+    const keel::f64 step = keel::pow(2.0, keel::floor(keel::log2(uSpan) + 1e-9)) * 0.5;
+    if (!(step > 0.0) || !keel::is_finite(step)) return;
+
+    const keel::f64 winULo = keel::floor((uLo - 0.5 * uSpan) / step) * step;
+    const keel::f64 winUHi = keel::ceil((uHi + 0.5 * uSpan) / step) * step;
+    const keel::f64 valLo = isLog ? keel::pow(10.0, winULo) : winULo;
+    const keel::f64 valHi = isLog ? keel::pow(10.0, winUHi) : winUHi;
+
+    keel::usize lo = lowerBoundAsc(coords, count, dir, 0u, count, valLo);
+    keel::usize hi = upperBoundAsc(coords, count, dir, lo, count, valHi);
+    lo = (lo > 0u) ? (lo - 1u) : 0u;
+    hi = keel::min(count, hi + 1u);
+    if (isLog && coordAsc(coords, count, dir, 0u) <= 0.0 && lo == 1u && winULo <= uDataMin) {
+        lo = 0u;
+    }
+    const keel::usize minWin = keel::min<keel::usize>(count, 4u);
+    if (hi < lo + minWin) {
+        if (lo + minWin <= count) {
+            hi = lo + minWin;
+        } else {
+            hi = count;
+            lo = count - minWin;
+        }
+    }
+    if (dir == MonoDir::Desc) {
+        outStart = count - hi;
+        outEnd = count - lo;
+    } else {
+        outStart = lo;
+        outEnd = hi;
+    }
+}
+
+void buildAxisSampleSchedule(
+    keel::ArrayRef<keel::f64> coords,
+    keel::usize count,
+    bool has1DVec,
+    keel::usize rStart,
+    keel::usize rEnd,
+    keel::usize targetN,
+    bool isLog,
+    MonoDir dir,
+    keel::Array<keel::usize>& outIdx,
+    keel::Array<keel::usize>& outMidB0,
+    keel::Array<keel::usize>& outMidB1
+) {
+    const keel::usize visN = rEnd - rStart;
+    outIdx.clear();
+    outMidB0.clear();
+    outMidB1.clear();
+    if (visN == 0u || targetN == 0u) return;
+
+    const keel::usize effTarget = keel::min(visN, targetN);
+    outIdx.reserve(effTarget);
+
+    if (visN <= effTarget) {
+        for (keel::usize i = rStart; i < rEnd; ++i) {
+            outIdx.push_back(i);
+        }
+    } else if (isLog && dir != MonoDir::None && has1DVec && effTarget >= 2u) {
+        const keel::usize ascStart = (dir == MonoDir::Desc) ? (count - rEnd) : rStart;
+        const keel::usize ascEnd = (dir == MonoDir::Desc) ? (count - rStart) : rEnd;
+        const keel::f64 lastAsc = coordAsc(coords, count, dir, ascEnd - 1u);
+        if (!(lastAsc > 0.0)) {
+            for (keel::usize i = 0u; i < effTarget; ++i) {
+                const keel::usize idx = (i + 1u == effTarget)
+                    ? (rEnd - 1u)
+                    : (rStart + (i * (visN - 1u)) / (effTarget - 1u));
+                outIdx.push_back(idx);
+            }
+        } else {
+            keel::ArenaTemp tmp = keel::get_scratch();
+            keel::Array<keel::usize> ascIdx(tmp.allocator());
+            ascIdx.reserve(effTarget);
+            const keel::usize posStart = upperBoundAsc(coords, count, dir, ascStart, ascEnd, 0.0);
+            keel::usize remBudget = effTarget;
+            if (posStart > ascStart) {
+                ascIdx.push_back(posStart - 1u);
+                remBudget = effTarget - 1u;
+            }
+            const keel::usize posCount = ascEnd - posStart;
+            if (posCount <= remBudget) {
+                for (keel::usize i = posStart; i < ascEnd; ++i) {
+                    ascIdx.push_back(i);
+                }
+            } else if (remBudget == 1u) {
+                ascIdx.push_back(ascEnd - 1u);
+            } else {
+                keel::usize prev = posStart;
+                ascIdx.push_back(prev);
+                keel::f64 curLog = keel::log10(coordAsc(coords, count, dir, prev));
+                const keel::f64 logHi = keel::log10(lastAsc);
+                keel::usize remSteps = remBudget - 1u;
+                while (remSteps > 1u) {
+                    if ((ascEnd - 1u - prev) <= remSteps) {
+                        for (keel::usize i = prev + 1u; i < ascEnd; ++i) {
+                            ascIdx.push_back(i);
+                        }
+                        remSteps = 0u;
+                        break;
+                    }
+                    const keel::f64 nextTargetLog = curLog + (logHi - curLog) / keel::as<keel::f64>(remSteps);
+                    const keel::f64 nextTarget = keel::pow(10.0, nextTargetLog);
+                    const keel::usize maxCand = (ascEnd - 1u) - (remSteps - 1u);
+                    keel::usize cand = prev + 1u;
+                    if (nextTarget > coordAsc(coords, count, dir, prev + 1u)) {
+                        const keel::usize lo = lowerBoundAsc(coords, count, dir, prev + 1u, maxCand + 1u, nextTarget);
+                        if (lo > maxCand) {
+                            cand = maxCand;
+                        } else if (lo > prev + 1u) {
+                            const keel::f64 dHi = keel::abs(keel::log10(coordAsc(coords, count, dir, lo)) - nextTargetLog);
+                            const keel::f64 dLo = keel::abs(keel::log10(coordAsc(coords, count, dir, lo - 1u)) - nextTargetLog);
+                            cand = (dLo <= dHi) ? (lo - 1u) : lo;
+                        } else {
+                            cand = lo;
+                        }
+                    }
+                    ascIdx.push_back(cand);
+                    prev = cand;
+                    curLog = keel::log10(coordAsc(coords, count, dir, cand));
+                    --remSteps;
+                }
+                if (remSteps >= 1u) {
+                    ascIdx.push_back(ascEnd - 1u);
+                }
+            }
+            if (dir == MonoDir::Desc) {
+                for (keel::usize k = ascIdx.size(); k > 0u; --k) {
+                    outIdx.push_back((count - 1u) - ascIdx[k - 1u]);
+                }
+            } else {
+                for (keel::usize k = 0u; k < ascIdx.size(); ++k) {
+                    outIdx.push_back(ascIdx[k]);
+                }
+            }
+        }
+    } else {
+        for (keel::usize i = 0u; i < effTarget; ++i) {
+            const keel::usize idx = (effTarget <= 1u)
+                ? rStart
+                : ((i + 1u == effTarget)
+                    ? (rEnd - 1u)
+                    : (rStart + (i * (visN - 1u)) / (effTarget - 1u)));
+            outIdx.push_back(idx);
+        }
+    }
+
+    const keel::usize outN = outIdx.size();
+    outMidB0.resize(outN, rStart);
+    outMidB1.resize(outN, rEnd);
+    for (keel::usize m = 0u; m < outN; ++m) {
+        const keel::usize b0 = (m == 0u) ? rStart : ((outIdx[m - 1u] + outIdx[m] + 1u) / 2u);
+        const keel::usize b1 = (m + 1u == outN) ? rEnd : keel::max(b0 + 1u, (outIdx[m] + outIdx[m + 1u] + 1u) / 2u);
+        outMidB0[m] = keel::clamp(b0, rStart, rEnd - 1u);
+        outMidB1[m] = keel::clamp(b1, outMidB0[m] + 1u, rEnd);
+    }
+}
+
+struct Grid2DCacheEntry {
+    const gfx::GraphicsScene* scene = nullptr;
+    gfx::NodeId node_id = gfx::kInvalidNodeId;
+    keel::u64 node_version = 0u;
+    keel::u64 last_scene_gen = 0u;
+    keel::u64 last_used_tick = 0u;
+
+    // Level 1: Source matrix invariants across all zoom/pan tiles for a fixed node_version
+    bool stats_valid = false;
+    keel::usize src_r = 0u;
+    keel::usize src_c = 0u;
+    MonoDir x_dir = MonoDir::None;
+    MonoDir y_dir = MonoDir::None;
+    bool has_c_lo_hi = false;
+    keel::f64 c_min = 0.0;
+    keel::f64 c_max = 1.0;
+    keel::f64 c_mean = 0.0;
+
+    // Level 2: Last downsampled tile result
+    bool tile_valid = false;
+    keel::usize tile_max_dim = 0u;
+    bool tile_is_3d = false;
+    WireColorMode tile_face_mode = WireColorMode::Fixed;
+    bool tile_x_log = false;
+    bool tile_y_log = false;
+    keel::usize tile_r_start = 0u;
+    keel::usize tile_r_end = 0u;
+    keel::usize tile_c_start = 0u;
+    keel::usize tile_c_end = 0u;
+    bool tile_decimated = false;
+    keel::u32 tile_grid_rows = 0u;
+    keel::u32 tile_grid_cols = 0u;
+    keel::u8 tile_cdata_cols = 0u;
+    keel::Array<keel::f64> tile_x{};
+    keel::Array<keel::f64> tile_y{};
+    keel::Array<keel::f64> tile_z{};
+    keel::Array<keel::f64> tile_cdata{};
+};
+
+constexpr keel::usize kMaxGridCacheEntries = 8u;
+
+keel::Array<Grid2DCacheEntry>& grid2DCache() {
+    static keel::Array<Grid2DCacheEntry> cache;
+    return cache;
+}
+
+keel::u64& grid2DCacheTick() noexcept {
+    static keel::u64 tick = 0u;
+    return tick;
+}
+
+[[nodiscard]] Grid2DCacheEntry* findOrAllocGrid2DCacheEntry(
+    const gfx::GraphicsScene& scene,
+    gfx::NodeId node_id
+) {
+    auto& cache = grid2DCache();
+    for (keel::usize i = 0u; i < cache.size(); ++i) {
+        if (cache[i].scene == &scene && cache[i].node_id == node_id) {
+            cache[i].last_used_tick = ++grid2DCacheTick();
+            return &cache[i];
+        }
+    }
+    if (cache.size() < kMaxGridCacheEntries) {
+        cache.push_back(Grid2DCacheEntry{});
+        Grid2DCacheEntry& e = cache.back();
+        e.scene = &scene;
+        e.node_id = node_id;
+        e.last_used_tick = ++grid2DCacheTick();
+        return &e;
+    }
+    keel::usize lru = 0u;
+    for (keel::usize i = 1u; i < cache.size(); ++i) {
+        if (cache[i].last_used_tick < cache[lru].last_used_tick) {
+            lru = i;
+        }
+    }
+    cache[lru] = Grid2DCacheEntry{};
+    cache[lru].scene = &scene;
+    cache[lru].node_id = node_id;
+    cache[lru].last_used_tick = ++grid2DCacheTick();
+    return &cache[lru];
+}
+
+void copyF64Array(keel::Array<keel::f64>& dst, const keel::Array<keel::f64>& src) {
+    dst.resize(src.size());
+    if (!src.empty()) {
+        keel::mem_copy(dst.data(), src.data(), src.size() * sizeof(keel::f64));
+    }
+}
+
+} // namespace
+
+void pruneGrid2DCacheForScene(const gfx::GraphicsScene& scene) noexcept {
+    auto& cache = grid2DCache();
+    keel::usize i = 0u;
+    while (i < cache.size()) {
+        if (cache[i].scene == &scene && !scene.hasNode(cache[i].node_id)) {
+            cache.swap_remove(i);
+        } else {
+            ++i;
+        }
+    }
+}
+
 void extractGrid2DDownsampled(
     const Value& x_val,
     const Value& y_val,
     const Value& z_val,
     const Value& c_val,
     keel::usize max_dim,
-    WireSeriesData& dst
+    WireSeriesData& dst,
+    bool x_log,
+    bool y_log,
+    bool clip_to_viewport,
+    keel::f64 x_lo,
+    keel::f64 x_hi,
+    keel::f64 y_lo,
+    keel::f64 y_hi,
+    const gfx::GraphicsScene* cache_scene,
+    gfx::NodeId cache_node_id
 ) {
     if (!z_val.isNumeric() || z_val.isEmpty()) return;
     const keel::usize src_r = z_val.dims().rows();
@@ -291,68 +667,168 @@ void extractGrid2DDownsampled(
 
     dst.raw_point_count = src_r * src_c;
     const keel::usize max_nodes = max_dim * max_dim;
-    keel::usize dst_r = src_r;
-    keel::usize dst_c = src_c;
-    if (src_r * src_c > max_nodes) {
-        const keel::f64 ratio = keel::sqrt(keel::as<keel::f64>(max_nodes) / keel::as<keel::f64>(src_r * src_c));
-        dst_r = keel::clamp<keel::usize>(
-            keel::as<keel::usize>(keel::round_i64(keel::as<keel::f64>(src_r) * ratio)),
-            keel::min<keel::usize>(src_r, 2u),
-            src_r
-        );
-        dst_c = keel::clamp<keel::usize>(
-            keel::as<keel::usize>(keel::round_i64(keel::as<keel::f64>(src_c) * ratio)),
-            keel::min<keel::usize>(src_c, 2u),
-            src_c
-        );
-    }
-    dst.decimated = (dst_r < src_r || dst_c < src_c);
-    dst.grid_rows = keel::as<keel::u32>(dst_r);
-    dst.grid_cols = keel::as<keel::u32>(dst_c);
 
     const bool x_is_mat = x_val.isNumeric() && x_val.dims().rows() == src_r && x_val.dims().cols() == src_c;
     const bool y_is_mat = y_val.isNumeric() && y_val.dims().rows() == src_r && y_val.dims().cols() == src_c;
     const bool has_c_mat = c_val.isNumeric() && c_val.dims().rows() == src_r && c_val.dims().cols() == src_c;
 
     keel::ArenaTemp scratch = keel::get_scratch();
-    const keel::ArrayRef<keel::f64> zv_dbl = coerce::viewDouble(z_val, scratch);
     const keel::ArrayRef<keel::f64> xv_dbl = x_val.isNumeric() ? coerce::viewDouble(x_val, scratch) : keel::ArrayRef<keel::f64>{};
     const keel::ArrayRef<keel::f64> yv_dbl = y_val.isNumeric() ? coerce::viewDouble(y_val, scratch) : keel::ArrayRef<keel::f64>{};
-    const keel::ArrayRef<keel::f64> cv_dbl = has_c_mat ? coerce::viewDouble(c_val, scratch) : keel::ArrayRef<keel::f64>{};
+    const bool has_vec_x = (!x_is_mat && x_val.isNumeric() && xv_dbl.size() >= src_c);
+    const bool has_vec_y = (!y_is_mat && y_val.isNumeric() && yv_dbl.size() >= src_r);
 
-    // Compute exact color range across the full undecimated source matrix first.
-    keel::f64 c_lo = keel::Limits<keel::f64>::infinity();
-    keel::f64 c_hi = -keel::Limits<keel::f64>::infinity();
-    const keel::ArrayRef<keel::f64> full_c = has_c_mat ? cv_dbl : zv_dbl;
-    for (keel::usize k = 0u; k < full_c.size(); ++k) {
-        const keel::f64 v = full_c[k];
-        if (keel::is_finite(v)) {
-            c_lo = keel::min(c_lo, v);
-            c_hi = keel::max(c_hi, v);
+    Grid2DCacheEntry* ce = nullptr;
+    if (cache_scene != nullptr && cache_node_id != gfx::kInvalidNodeId && cache_scene->hasNode(cache_node_id)) {
+        ce = findOrAllocGrid2DCacheEntry(*cache_scene, cache_node_id);
+        const keel::u64 cur_gen = cache_scene->generation();
+        const keel::u64 cur_ver = cache_scene->nodeVersion(cache_node_id);
+        if (ce->last_scene_gen > cur_gen || ce->node_version != cur_ver ||
+            ce->src_r != src_r || ce->src_c != src_c) {
+            ce->stats_valid = false;
+            ce->tile_valid = false;
+            ce->node_version = cur_ver;
+            ce->src_r = src_r;
+            ce->src_c = src_c;
+        }
+        ce->last_scene_gen = cur_gen;
+    }
+
+    MonoDir x_dir = MonoDir::None;
+    MonoDir y_dir = MonoDir::None;
+    keel::f64 c_mean = 0.0;
+    keel::ArrayRef<keel::f64> zv_dbl{};
+    keel::ArrayRef<keel::f64> cv_dbl{};
+
+    if (ce != nullptr && ce->stats_valid) {
+        x_dir = ce->x_dir;
+        y_dir = ce->y_dir;
+        c_mean = ce->c_mean;
+        if (ce->has_c_lo_hi) {
+            dst.c_min = ce->c_min;
+            dst.c_max = ce->c_max;
+        }
+    } else {
+        zv_dbl = coerce::viewDouble(z_val, scratch);
+        cv_dbl = has_c_mat ? coerce::viewDouble(c_val, scratch) : keel::ArrayRef<keel::f64>{};
+        x_dir = has_vec_x ? detectMonotonic1D(xv_dbl, src_c) : MonoDir::None;
+        y_dir = has_vec_y ? detectMonotonic1D(yv_dbl, src_r) : MonoDir::None;
+
+        // Compute exact global color range and mean across the full undecimated source matrix first.
+        keel::f64 c_lo = keel::Limits<keel::f64>::infinity();
+        keel::f64 c_hi = -keel::Limits<keel::f64>::infinity();
+        keel::f64 c_sum = 0.0;
+        keel::usize c_cnt = 0u;
+        const keel::ArrayRef<keel::f64> full_c = has_c_mat ? cv_dbl : zv_dbl;
+        for (keel::usize k = 0u; k < full_c.size(); ++k) {
+            const keel::f64 v = full_c[k];
+            if (keel::is_finite(v)) {
+                if (v < c_lo) c_lo = v;
+                if (v > c_hi) c_hi = v;
+                c_sum += v;
+                ++c_cnt;
+            }
+        }
+        c_mean = (c_cnt > 0u) ? (c_sum / keel::as<keel::f64>(c_cnt)) : 0.0;
+        const bool has_c = keel::is_finite(c_lo) && keel::is_finite(c_hi);
+        if (has_c) {
+            dst.c_min = c_lo;
+            dst.c_max = (c_hi > c_lo) ? c_hi : (c_lo + 1.0);
+        }
+        if (ce != nullptr) {
+            ce->stats_valid = true;
+            ce->x_dir = x_dir;
+            ce->y_dir = y_dir;
+            ce->has_c_lo_hi = has_c;
+            ce->c_min = dst.c_min;
+            ce->c_max = dst.c_max;
+            ce->c_mean = c_mean;
         }
     }
-    const keel::f64 c_mid = (keel::is_finite(c_lo) && keel::is_finite(c_hi)) ? (0.5 * (c_lo + c_hi)) : 0.0;
 
-    auto mapIdx = [](keel::usize i, keel::usize dst_n, keel::usize src_n) -> keel::usize {
-        if (dst_n <= 1u || src_n <= 1u) return 0u;
-        if (i + 1u == dst_n) return src_n - 1u;
-        return keel::min(src_n - 1u, (i * (src_n - 1u)) / (dst_n - 1u));
-    };
+    keel::usize r_start = 0u, r_end = src_r;
+    keel::usize c_start = 0u, c_end = src_c;
+    if (clip_to_viewport && !dst.is_3d && src_r * src_c > max_nodes) {
+        computeQuantizedAxisWindow(xv_dbl, src_c, x_dir, x_log, x_lo, x_hi, c_start, c_end);
+        computeQuantizedAxisWindow(yv_dbl, src_r, y_dir, y_log, y_lo, y_hi, r_start, r_end);
+    }
 
-    // Store X as 1D (length dst_c) or 2D row-major (dst_r * dst_c), Y as 1D (length dst_r) or 2D row-major
+    if (ce != nullptr && ce->tile_valid &&
+        ce->tile_max_dim == max_dim &&
+        ce->tile_is_3d == dst.is_3d &&
+        ce->tile_face_mode == dst.face_mode &&
+        ce->tile_x_log == x_log &&
+        ce->tile_y_log == y_log &&
+        ce->tile_r_start == r_start &&
+        ce->tile_r_end == r_end &&
+        ce->tile_c_start == c_start &&
+        ce->tile_c_end == c_end) {
+        dst.decimated = ce->tile_decimated;
+        dst.grid_rows = ce->tile_grid_rows;
+        dst.grid_cols = ce->tile_grid_cols;
+        dst.cdata_cols = ce->tile_cdata_cols;
+        copyF64Array(dst.x, ce->tile_x);
+        copyF64Array(dst.y, ce->tile_y);
+        copyF64Array(dst.z, ce->tile_z);
+        copyF64Array(dst.cdata, ce->tile_cdata);
+        return;
+    }
+
+    if (zv_dbl.empty()) {
+        zv_dbl = coerce::viewDouble(z_val, scratch);
+        cv_dbl = has_c_mat ? coerce::viewDouble(c_val, scratch) : keel::ArrayRef<keel::f64>{};
+    }
+    const keel::ArrayRef<keel::f64> full_c = has_c_mat ? cv_dbl : zv_dbl;
+
+    const keel::usize vis_r = r_end - r_start;
+    const keel::usize vis_c = c_end - c_start;
+    keel::usize dst_r = vis_r;
+    keel::usize dst_c = vis_c;
+    if (vis_r * vis_c > max_nodes) {
+        const keel::f64 ratio = keel::sqrt(keel::as<keel::f64>(max_nodes) / keel::as<keel::f64>(vis_r * vis_c));
+        dst_r = keel::clamp<keel::usize>(
+            keel::as<keel::usize>(keel::round_i64(keel::as<keel::f64>(vis_r) * ratio)),
+            keel::min<keel::usize>(vis_r, 2u),
+            vis_r
+        );
+        dst_c = keel::clamp<keel::usize>(
+            keel::as<keel::usize>(keel::round_i64(keel::as<keel::f64>(vis_c) * ratio)),
+            keel::min<keel::usize>(vis_c, 2u),
+            vis_c
+        );
+    }
+
+    keel::Array<keel::usize> idxR(scratch.allocator());
+    keel::Array<keel::usize> midB0R(scratch.allocator());
+    keel::Array<keel::usize> midB1R(scratch.allocator());
+    keel::Array<keel::usize> idxC(scratch.allocator());
+    keel::Array<keel::usize> midB0C(scratch.allocator());
+    keel::Array<keel::usize> midB1C(scratch.allocator());
+    buildAxisSampleSchedule(yv_dbl, src_r, has_vec_y, r_start, r_end, dst_r, y_log, y_dir, idxR, midB0R, midB1R);
+    buildAxisSampleSchedule(xv_dbl, src_c, has_vec_x, c_start, c_end, dst_c, x_log, x_dir, idxC, midB0C, midB1C);
+
+    const keel::usize actual_r = idxR.size();
+    const keel::usize actual_c = idxC.size();
+    if (actual_r == 0u || actual_c == 0u) return;
+
+    dst.decimated = (actual_r < src_r || actual_c < src_c || r_start > 0u || r_end < src_r || c_start > 0u || c_end < src_c);
+    dst.grid_rows = keel::as<keel::u32>(actual_r);
+    dst.grid_cols = keel::as<keel::u32>(actual_c);
+
+    // Store X as 1D (length actual_c) or 2D row-major (actual_r * actual_c), Y as 1D (length actual_r) or 2D row-major.
     if (x_is_mat) {
-        dst.x.resize(dst_r * dst_c);
-        for (keel::usize r = 0u; r < dst_r; ++r) {
-            const keel::usize sr = mapIdx(r, dst_r, src_r);
-            for (keel::usize c = 0u; c < dst_c; ++c) {
-                const keel::usize sc = mapIdx(c, dst_c, src_c);
-                dst.x[r * dst_c + c] = xv_dbl[sr + sc * src_r];
+        dst.x.resize(actual_r * actual_c);
+        for (keel::usize r = 0u; r < actual_r; ++r) {
+            const keel::usize sr = idxR[r];
+            for (keel::usize c = 0u; c < actual_c; ++c) {
+                const keel::usize sc = idxC[c];
+                dst.x[r * actual_c + c] = xv_dbl[sr + sc * src_r];
             }
         }
     } else {
-        dst.x.resize(dst_c);
-        for (keel::usize c = 0u; c < dst_c; ++c) {
-            const keel::usize sc = mapIdx(c, dst_c, src_c);
+        dst.x.resize(actual_c);
+        for (keel::usize c = 0u; c < actual_c; ++c) {
+            const keel::usize sc = idxC[c];
             dst.x[c] = (x_val.isNumeric() && sc < xv_dbl.size())
                 ? xv_dbl[sc]
                 : keel::as<keel::f64>(sc + 1u);
@@ -360,65 +836,96 @@ void extractGrid2DDownsampled(
     }
 
     if (y_is_mat) {
-        dst.y.resize(dst_r * dst_c);
-        for (keel::usize r = 0u; r < dst_r; ++r) {
-            const keel::usize sr = mapIdx(r, dst_r, src_r);
-            for (keel::usize c = 0u; c < dst_c; ++c) {
-                const keel::usize sc = mapIdx(c, dst_c, src_c);
-                dst.y[r * dst_c + c] = yv_dbl[sr + sc * src_r];
+        dst.y.resize(actual_r * actual_c);
+        for (keel::usize r = 0u; r < actual_r; ++r) {
+            const keel::usize sr = idxR[r];
+            for (keel::usize c = 0u; c < actual_c; ++c) {
+                const keel::usize sc = idxC[c];
+                dst.y[r * actual_c + c] = yv_dbl[sr + sc * src_r];
             }
         }
     } else {
-        dst.y.resize(dst_r);
-        for (keel::usize r = 0u; r < dst_r; ++r) {
-            const keel::usize sr = mapIdx(r, dst_r, src_r);
+        dst.y.resize(actual_r);
+        for (keel::usize r = 0u; r < actual_r; ++r) {
+            const keel::usize sr = idxR[r];
             dst.y[r] = (y_val.isNumeric() && sr < yv_dbl.size())
                 ? yv_dbl[sr]
                 : keel::as<keel::f64>(sr + 1u);
         }
     }
 
-    dst.z.resize(dst_r * dst_c);
+    dst.z.resize(actual_r * actual_c);
     if (has_c_mat) {
         dst.cdata_cols = 1u;
-        dst.cdata.resize(dst_r * dst_c);
+        dst.cdata.resize(actual_r * actual_c);
     }
 
-    const bool peak_preserve = dst.decimated && x_is_mat && y_is_mat && has_c_mat;
-    for (keel::usize r = 0u; r < dst_r; ++r) {
-        const keel::usize sr = mapIdx(r, dst_r, src_r);
-        const keel::usize r0 = (r == 0u) ? 0u : ((r * src_r) / dst_r);
-        const keel::usize r1 = (r + 1u == dst_r) ? src_r : keel::max(r0 + 1u, ((r + 1u) * src_r) / dst_r);
-        for (keel::usize c = 0u; c < dst_c; ++c) {
-            const keel::usize sc = mapIdx(c, dst_c, src_c);
-            const keel::f64 zv = zv_dbl[sr + sc * src_r];
-            dst.z[r * dst_c + c] = zv;
-            if (has_c_mat) {
-                keel::f64 cv = cv_dbl[sr + sc * src_r];
-                if (peak_preserve && r > 0u && r + 1u < dst_r && c > 0u && c + 1u < dst_c && keel::is_finite(cv)) {
-                    const keel::usize c0 = (c * src_c) / dst_c;
-                    const keel::usize c1 = keel::max(c0 + 1u, ((c + 1u) * src_c) / dst_c);
-                    keel::f64 best_dev = keel::abs(cv - c_mid);
-                    for (keel::usize br = r0; br < r1; ++br) {
-                        for (keel::usize bc = c0; bc < c1; ++bc) {
-                            const keel::f64 sv = cv_dbl[br + bc * src_r];
+    const bool do_pool = (actual_r < vis_r || actual_c < vis_c);
+    const bool flat_2d = !dst.is_3d && (dst.face_mode != WireColorMode::Interp);
+
+    for (keel::usize r = 0u; r < actual_r; ++r) {
+        const keel::usize sr = idxR[r];
+        const bool is_last_r = (r + 1u == actual_r);
+        const bool inner_r = (r > 0u && !is_last_r);
+        const keel::usize pr0 = flat_2d ? sr : midB0R[r];
+        const keel::usize pr1 = flat_2d ? (is_last_r ? (sr + 1u) : keel::max(sr + 1u, idxR[r + 1u])) : midB1R[r];
+        for (keel::usize c = 0u; c < actual_c; ++c) {
+            const keel::usize sc = idxC[c];
+            const bool is_last_c = (c + 1u == actual_c);
+            const bool inner_c = (c > 0u && !is_last_c);
+            const keel::usize geom_idx = sr + sc * src_r;
+            keel::usize pool_idx = geom_idx;
+
+            if (do_pool && (flat_2d ? (!is_last_r && !is_last_c) : (inner_r && inner_c))) {
+                const keel::usize pc0 = flat_2d ? sc : midB0C[c];
+                const keel::usize pc1 = flat_2d ? keel::max(sc + 1u, idxC[c + 1u]) : midB1C[c];
+                if (pr1 > pr0 + 1u || pc1 > pc0 + 1u) {
+                    keel::f64 best_dev = -1.0;
+                    for (keel::usize br = pr0; br < pr1; ++br) {
+                        for (keel::usize bc = pc0; bc < pc1; ++bc) {
+                            const keel::usize sidx = br + bc * src_r;
+                            const keel::f64 sv = full_c[sidx];
                             if (keel::is_finite(sv)) {
-                                const keel::f64 dev = keel::abs(sv - c_mid);
+                                const keel::f64 dev = keel::abs(sv - c_mean);
                                 if (dev > best_dev) {
                                     best_dev = dev;
-                                    cv = sv;
+                                    pool_idx = sidx;
                                 }
                             }
                         }
                     }
                 }
-                dst.cdata[r * dst_c + c] = cv;
+            }
+
+            const keel::usize dst_idx = r * actual_c + c;
+            if (has_c_mat) {
+                dst.z[dst_idx] = zv_dbl[geom_idx];
+                dst.cdata[dst_idx] = cv_dbl[pool_idx];
+            } else {
+                dst.z[dst_idx] = zv_dbl[pool_idx];
             }
         }
     }
-    if (keel::is_finite(c_lo) && keel::is_finite(c_hi)) {
-        dst.c_min = c_lo;
-        dst.c_max = (c_hi > c_lo) ? c_hi : (c_lo + 1.0);
+
+    if (ce != nullptr) {
+        ce->tile_valid = true;
+        ce->tile_max_dim = max_dim;
+        ce->tile_is_3d = dst.is_3d;
+        ce->tile_face_mode = dst.face_mode;
+        ce->tile_x_log = x_log;
+        ce->tile_y_log = y_log;
+        ce->tile_r_start = r_start;
+        ce->tile_r_end = r_end;
+        ce->tile_c_start = c_start;
+        ce->tile_c_end = c_end;
+        ce->tile_decimated = dst.decimated;
+        ce->tile_grid_rows = dst.grid_rows;
+        ce->tile_grid_cols = dst.grid_cols;
+        ce->tile_cdata_cols = dst.cdata_cols;
+        copyF64Array(ce->tile_x, dst.x);
+        copyF64Array(ce->tile_y, dst.y);
+        copyF64Array(ce->tile_z, dst.z);
+        copyF64Array(ce->tile_cdata, dst.cdata);
     }
 }
 

@@ -159,6 +159,7 @@ case 1u: { // FitAxes
                 scene.setProperty(ax_id, "ZLimMode", Value::fromString("auto", mr), mr);
             }
             scene.recomputeAxesAutoLimits(ax_id, mr);
+            worker_detail::syncLinkedAutoLimitsAfterReset(scene, fig_id, ax_id, (mask & (1u << 0)) != 0u, (mask & (1u << 1)) != 0u, mr);
         }
     }
     break;

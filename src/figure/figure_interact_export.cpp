@@ -20,6 +20,95 @@
 
 namespace numkit::ide {
 
+namespace worker_detail {
+
+void syncLinkedAutoLimitsAfterReset(
+    gfx::GraphicsScene& scene,
+    gfx::NodeId fig_id,
+    gfx::NodeId ax_id,
+    bool reset_x,
+    bool reset_y,
+    keel::Allocator* mr
+) {
+    if (!reset_x && !reset_y) return;
+    if (!scene.hasNode(ax_id) || scene.classOf(ax_id) != gfx::ClassId::Axes) return;
+
+    keel::i32 grp_id = -1;
+    bool lx = false;
+    bool ly = false;
+    if (!scene.tryGetAxisLinkInfo(ax_id, grp_id, lx, ly) || grp_id < 0) return;
+
+    const gfx::NodeId eff_fig = (fig_id != gfx::kInvalidNodeId && scene.hasNode(fig_id))
+        ? fig_id
+        : scene.containingFigure(ax_id);
+    if (eff_fig == gfx::kInvalidNodeId || !scene.hasNode(eff_fig)) return;
+
+    keel::Array<gfx::NodeId> members;
+    auto collectAxes = [&](gfx::NodeId cid) {
+        if (!scene.hasNode(cid) || scene.classOf(cid) != gfx::ClassId::Axes) return;
+        keel::i32 o_grp = -1;
+        bool o_lx = false;
+        bool o_ly = false;
+        if (scene.tryGetAxisLinkInfo(cid, o_grp, o_lx, o_ly) && o_grp == grp_id) {
+            members.push_back(cid);
+        }
+    };
+    const keel::ArrayRef<gfx::NodeId> f_ch = scene.childIds(eff_fig);
+    for (keel::usize i = 0u; i < f_ch.size(); ++i) {
+        const gfx::NodeId cid = f_ch[i];
+        if (!scene.hasNode(cid)) continue;
+        if (scene.classOf(cid) == gfx::ClassId::Axes) {
+            collectAxes(cid);
+        } else if (scene.classOf(cid) == gfx::ClassId::TiledChartLayout) {
+            const keel::ArrayRef<gfx::NodeId> t_ch = scene.childIds(cid);
+            for (keel::usize j = 0u; j < t_ch.size(); ++j) {
+                collectAxes(t_ch[j]);
+            }
+        }
+    }
+    if (members.size() < 2u) return;
+
+    auto unifyAxis = [&](bool is_x) {
+        const keel::StringRef mode_prop = is_x ? "XLimMode" : "YLimMode";
+        const keel::StringRef lim_prop = is_x ? "XLim" : "YLim";
+        const Value auto_v = Value::fromString("auto", mr);
+        for (keel::usize i = 0u; i < members.size(); ++i) {
+            const gfx::NodeId mid = members[i];
+            if (!is_x && scene.rulerId(mid, 'Y') != gfx::kInvalidNodeId) {
+                if (const gfx::NodeId yl = scene.rulerId(mid, 'y'); yl != gfx::kInvalidNodeId) {
+                    scene.setProperty(yl, "LimitsMode", auto_v, mr);
+                }
+            } else {
+                scene.setProperty(mid, mode_prop, auto_v, mr);
+            }
+            scene.recomputeAxesAutoLimits(mid, mr);
+        }
+        bool valid = false;
+        keel::f64 u_lo = 0.0;
+        keel::f64 u_hi = 0.0;
+        keel::ArenaTemp scratch = keel::get_scratch(mr);
+        for (keel::usize i = 0u; i < members.size(); ++i) {
+            const Value lv = scene.getProperty(members[i], lim_prop, mr);
+            if (!lv.isNumeric() || lv.numel() < 2u) continue;
+            const keel::ArrayRef<keel::f64> lvv = coerce::viewDouble(lv, scratch);
+            if (lvv.size() < 2u || !keel::is_finite(lvv[0u]) || !keel::is_finite(lvv[1u]) || !(lvv[1u] > lvv[0u])) continue;
+            if (!valid) { u_lo = lvv[0u]; u_hi = lvv[1u]; valid = true; }
+            else { u_lo = keel::min(u_lo, lvv[0u]); u_hi = keel::max(u_hi, lvv[1u]); }
+        }
+        if (valid && u_hi > u_lo) {
+            Value pair = Value::matrix(1u, 2u, ValueType::DOUBLE, mr);
+            pair.dataMut<keel::f64>()[0u] = u_lo;
+            pair.dataMut<keel::f64>()[1u] = u_hi;
+            scene.setProperty(ax_id, lim_prop, pair, mr);
+        }
+    };
+
+    if (reset_x && lx) unifyAxis(true);
+    if (reset_y && ly) unifyAxis(false);
+}
+
+} // namespace worker_detail
+
 FigureInteractResponse handleFigureInteract(
     StandardEngine& engine,
     const FigureInteractRequest& req
@@ -101,6 +190,7 @@ FigureInteractResponse handleFigureInteract(
                     scene.setProperty(y_right_id, "LimitsMode", Value::fromString("auto", mr), mr);
                 }
                 scene.recomputeAxesAutoLimits(req.axes_node_id, mr);
+                worker_detail::syncLinkedAutoLimitsAfterReset(scene, req.fig_node_id, req.axes_node_id, true, true, mr);
                 if (scene.axesBoundsFlags(req.axes_node_id).anyZ) {
                     scene.setProperty(req.axes_node_id, "View", makePair(-37.5, 30.0), mr);
                 } else {

@@ -238,8 +238,18 @@ void extractGrid2DDownsampled(
     const Value& z_val,
     const Value& c_val,
     keel::usize max_dim,
-    WireSeriesData& dst
+    WireSeriesData& dst,
+    bool x_log = false,
+    bool y_log = false,
+    bool clip_to_viewport = false,
+    keel::f64 x_lo = 1.0,
+    keel::f64 x_hi = 0.0,
+    keel::f64 y_lo = 1.0,
+    keel::f64 y_hi = 0.0,
+    const gfx::GraphicsScene* cache_scene = nullptr,
+    gfx::NodeId cache_node_id = gfx::kInvalidNodeId
 );
+void pruneGrid2DCacheForScene(const gfx::GraphicsScene& scene) noexcept;
 [[nodiscard]] const WireAxesViewOverride* findAxesOverride(
     const FigureViewRequest& req,
     keel::i32 axes_node_id
