@@ -318,6 +318,14 @@ FigureViewResponse buildFigureViewResponse(
             WireAnnotationData an;
             an.node_id = cid;
             an.shape_type = keel::String::from("textbox");
+            if (scene.hasProperty(cid, "Tag")) {
+                keel::String tag = worker_detail::propStr(scene, cid, "Tag", mr);
+                tag.to_ascii_lower_in_place();
+                if (tag == "textbox" || tag == "rectangle" || tag == "ellipse" ||
+                    tag == "line" || tag == "arrow" || tag == "textarrow") {
+                    an.shape_type = keel::move(tag);
+                }
+            }
             an.x1 = pv[0u];
             an.y1 = pv[1u];
             an.x2 = an.x1 + pv[2u];
@@ -327,11 +335,34 @@ FigureViewResponse buildFigureViewResponse(
             }
             const keel::f64 afs = scene.fontSizeInPoints(cid, mr);
             if (keel::is_finite(afs) && afs > 0.0) an.font_size = keel::as<keel::f32>(afs);
+            if (scene.hasProperty(cid, "FontWeight")) {
+                an.font_bold = worker_detail::eqNoCase(worker_detail::propStr(scene, cid, "FontWeight", mr).as_ref(), "bold");
+            }
+            if (scene.hasProperty(cid, "FontAngle")) {
+                an.font_italic = worker_detail::eqNoCase(worker_detail::propStr(scene, cid, "FontAngle", mr).as_ref(), "italic");
+            }
             if (scene.hasProperty(cid, "EdgeColor")) {
-                keel::discard(worker_detail::extractWireRgb(scene.getProperty(cid, "EdgeColor", mr), an.color));
+                const Value ec = scene.getProperty(cid, "EdgeColor", mr);
+                if (ec.isText() && worker_detail::eqNoCase(worker_detail::safeValueToString(ec).as_ref(), "none")) {
+                    an.has_edge = false;
+                } else {
+                    an.has_edge = worker_detail::extractWireRgb(ec, an.color);
+                }
             }
             if (scene.hasProperty(cid, "BackgroundColor")) {
                 an.has_face_color = worker_detail::extractWireRgb(scene.getProperty(cid, "BackgroundColor", mr), an.face_color);
+            }
+            if (scene.hasProperty(cid, "HorizontalAlignment")) {
+                const keel::String ha = worker_detail::propStr(scene, cid, "HorizontalAlignment", mr);
+                if (worker_detail::eqNoCase(ha.as_ref(), "center")) an.halign = 1u;
+                else if (worker_detail::eqNoCase(ha.as_ref(), "right")) an.halign = 2u;
+                else an.halign = 0u;
+            }
+            if (scene.hasProperty(cid, "VerticalAlignment")) {
+                const keel::String va = worker_detail::propStr(scene, cid, "VerticalAlignment", mr);
+                if (worker_detail::eqNoCase(va.as_ref(), "top")) an.valign = 0u;
+                else if (worker_detail::eqNoCase(va.as_ref(), "bottom")) an.valign = 2u;
+                else an.valign = 1u;
             }
             resp.annotations.push_back(keel::move(an));
         }

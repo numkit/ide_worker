@@ -91,6 +91,7 @@ void projectStandardAxes(
 
     if (dst.polar) {
         keel::discard(readLim(ax_id, "RLim", dst.r_lo, dst.r_hi));
+        keel::discard(readLim(ax_id, "CLim", dst.c_lo, dst.c_hi));
         dst.auto_r_lo = dst.r_lo;
         dst.auto_r_hi = dst.r_hi;
         if (eqNoCase(propStr(scene, ax_id, "RTickMode", mr).as_ref(), "manual")) {

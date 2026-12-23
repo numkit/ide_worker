@@ -219,12 +219,30 @@ bool projectAxesChildSeries(
             const FastVecReader xr = FastVecReader::fromValue(xv, yr.len);
             const FastVecReader zr = is3 ? FastVecReader::fromValue(zv) : FastVecReader{};
             decimateScatter2D(
-                xr, yr, zr, is3, sv, cv,
+                xr, yr, zr, is3 || dst.polar, sv, cv,
                 dst.x_lo, dst.x_hi,
                 ds.right_y_axis ? dst.y2_lo : dst.y_lo,
                 ds.right_y_axis ? dst.y2_hi : dst.y_hi,
                 ds
             );
+            ds.is_3d = is3;
+            if (!auto_clim_set && ds.cdata_cols == 1u && !ds.cdata.empty() &&
+                (!scene.hasProperty(scene.parentOf(cid), "CLimMode") ||
+                 eqNoCase(propStr(scene, scene.parentOf(cid), "CLimMode", mr).as_ref(), "auto"))) {
+                keel::f64 clo = keel::Limits<keel::f64>::infinity();
+                keel::f64 chi = -keel::Limits<keel::f64>::infinity();
+                for (keel::f64 v : ds.cdata) {
+                    if (keel::is_finite(v)) {
+                        clo = keel::min(clo, v);
+                        chi = keel::max(chi, v);
+                    }
+                }
+                if (keel::is_finite(clo) && keel::is_finite(chi) && chi > clo) {
+                    dst.c_lo = clo;
+                    dst.c_hi = chi;
+                    auto_clim_set = true;
+                }
+            }
             break;
         }
         case gfx::ClassId::Bar: {
@@ -335,13 +353,15 @@ bool projectAxesChildSeries(
             const Value yv = scene.hasProperty(cid, "YData") ? scene.getProperty(cid, "YData", mr) : Value();
             const Value zv = scene.hasProperty(cid, "ZData") ? scene.getProperty(cid, "ZData", mr) : Value();
             const Value cv = scene.hasProperty(cid, "CData") ? scene.getProperty(cid, "CData", mr) : Value();
+            const Value fvcd = scene.hasProperty(cid, "FaceVertexCData") ? scene.getProperty(cid, "FaceVertexCData", mr) : Value();
+            bool has_finite_z = false;
 
             if (faces.isNumeric() && !faces.isEmpty() && verts.isNumeric() && verts.dims().rows() > 0u && verts.dims().cols() >= 2u) {
                 const keel::usize nf = faces.dims().rows();
                 const keel::usize vpf = faces.dims().cols();
                 const keel::usize nv = verts.dims().rows();
                 const bool has_z = (verts.dims().cols() >= 3u);
-                ds.is_3d = has_z && dst.is_3d;
+                const bool per_vert_fvcd = (fvcd.isNumeric() && fvcd.dims().rows() == nv && fvcd.dims().cols() == 1u);
                 ds.raw_point_count = nf * vpf;
                 const keel::usize face_stride = keel::max<keel::usize>(1u, nf / 8192u);
                 const keel::usize out_nf = (nf + face_stride - 1u) / face_stride;
@@ -351,10 +371,15 @@ bool projectAxesChildSeries(
                 ds.x.reserve(out_nf * vpf);
                 ds.y.reserve(out_nf * vpf);
                 if (has_z) ds.z.reserve(out_nf * vpf);
+                if (per_vert_fvcd) {
+                    ds.cdata_cols = 1u;
+                    ds.cdata.reserve(out_nf * vpf);
+                }
 
                 auto scratch = keel::get_scratch(mr);
                 const auto fv = coerce::viewDouble(faces, scratch);
                 const auto vtv = coerce::viewDouble(verts, scratch);
+                const auto fvv = per_vert_fvcd ? coerce::viewDouble(fvcd, scratch) : keel::ArrayRef<keel::f64>{};
                 for (keel::usize f = 0u; f < nf; f += face_stride) {
                     for (keel::usize k = 0u; k < vpf; ++k) {
                         const keel::f64 raw_idx = fv[f + k * nf];
@@ -362,13 +387,23 @@ bool projectAxesChildSeries(
                             ds.x.push_back(keel::Limits<keel::f64>::quiet_nan());
                             ds.y.push_back(keel::Limits<keel::f64>::quiet_nan());
                             if (has_z) ds.z.push_back(keel::Limits<keel::f64>::quiet_nan());
+                            if (per_vert_fvcd) ds.cdata.push_back(keel::Limits<keel::f64>::quiet_nan());
                         } else {
                             const keel::usize vi = keel::min(nv - 1u, keel::as<keel::usize>(raw_idx - 1.0));
                             ds.x.push_back(vtv[vi + 0u * nv]);
                             ds.y.push_back(vtv[vi + 1u * nv]);
-                            if (has_z) ds.z.push_back(vtv[vi + 2u * nv]);
+                            if (has_z) {
+                                const keel::f64 zv_pt = vtv[vi + 2u * nv];
+                                ds.z.push_back(zv_pt);
+                                if (keel::is_finite(zv_pt)) has_finite_z = true;
+                            }
+                            if (per_vert_fvcd) ds.cdata.push_back(fvv[vi]);
                         }
                     }
+                }
+                if (has_finite_z) {
+                    ds.is_3d = true;
+                    dst.is_3d = true;
                 }
             } else if (xv.isNumeric() && yv.isNumeric() && !xv.isEmpty() && !yv.isEmpty()) {
                 const keel::usize vpf = (xv.dims().rows() == 1u && xv.dims().cols() > 1u) ? xv.dims().cols() : xv.dims().rows();
@@ -380,12 +415,33 @@ bool projectAxesChildSeries(
                 ds.y = extractVec1D(yv);
                 if (!zv.isEmpty()) {
                     ds.z = extractVec1D(zv);
-                    ds.is_3d = dst.is_3d;
+                    for (keel::f64 zval : ds.z) {
+                        if (keel::is_finite(zval)) { has_finite_z = true; break; }
+                    }
+                    if (has_finite_z) {
+                        ds.is_3d = true;
+                        dst.is_3d = true;
+                    }
                 }
             }
-            if (cv.isNumeric() && !cv.isEmpty()) {
+            if (ds.cdata.empty() && cv.isNumeric() && !cv.isEmpty()) {
                 ds.cdata_cols = 1u;
                 ds.cdata = extractVec1D(cv);
+            }
+            if (!auto_clim_set && !ds.cdata.empty()) {
+                keel::f64 clo = keel::Limits<keel::f64>::infinity();
+                keel::f64 chi = -keel::Limits<keel::f64>::infinity();
+                for (keel::f64 cval : ds.cdata) {
+                    if (keel::is_finite(cval)) {
+                        clo = keel::min(clo, cval);
+                        chi = keel::max(chi, cval);
+                    }
+                }
+                if (keel::is_finite(clo) && keel::is_finite(chi) && chi > clo) {
+                    dst.c_lo = clo;
+                    dst.c_hi = chi;
+                    auto_clim_set = true;
+                }
             }
             break;
         }
@@ -421,12 +477,52 @@ bool projectAxesChildSeries(
                     ds.sizes.push_back(wr.at(k));
                 }
             }
+            keel::f64 scale_factor = 0.9;
             if (scene.hasProperty(cid, "AutoScale")) {
                 ds.quiver_autoscale = !eqNoCase(propStr(scene, cid, "AutoScale", mr).as_ref(), "off");
             }
             if (scene.hasProperty(cid, "AutoScaleFactor")) {
                 const keel::f64 af = propScalar(scene, cid, "AutoScaleFactor", mr);
-                if (keel::is_finite(af) && af > 0.0) ds.quiver_scale = af;
+                if (keel::is_finite(af) && af > 0.0) scale_factor = af;
+            }
+            if (ds.quiver_autoscale && !ds.x.empty()) {
+                const keel::usize qn = ds.x.size();
+                auto minStep1D = [](keel::ArrayRef<keel::f64> src) -> keel::f64 {
+                    if (src.size() < 2u) return 0.0;
+                    keel::Array<keel::f64> sorted;
+                    sorted.reserve(src.size());
+                    for (keel::f64 val : src) {
+                        if (keel::is_finite(val)) sorted.push_back(val);
+                    }
+                    if (sorted.size() < 2u) return 0.0;
+                    keel::sort(sorted.begin(), sorted.end());
+                    const keel::f64 span = sorted.back() - sorted.front();
+                    if (!(span > 1e-12)) return 0.0;
+                    keel::f64 best = span;
+                    for (keel::usize i = 1u; i < sorted.size(); ++i) {
+                        const keel::f64 d = sorted[i] - sorted[i - 1u];
+                        if (d > span * 1e-6 && d < best) best = d;
+                    }
+                    return best;
+                };
+                const keel::f64 dx = minStep1D(ds.x.as_ref());
+                const keel::f64 dy = minStep1D(ds.y.as_ref());
+                const keel::f64 dz = is3 ? minStep1D(ds.z.as_ref()) : 0.0;
+                const keel::f64 del = keel::sqrt(dx * dx + dy * dy + dz * dz);
+                keel::f64 max_len = 0.0;
+                for (keel::usize k = 0u; k < qn; ++k) {
+                    const keel::f64 u = ds.aux1[k];
+                    const keel::f64 v = ds.aux2[k];
+                    const keel::f64 w = (is3 && k < ds.sizes.size()) ? ds.sizes[k] : 0.0;
+                    if (!keel::is_finite(u) || !keel::is_finite(v) || !keel::is_finite(w)) continue;
+                    const keel::f64 len = keel::sqrt(u * u + v * v + w * w);
+                    if (len > max_len) max_len = len;
+                }
+                ds.quiver_scale = (del > 1e-12 && max_len > 1e-12)
+                    ? (scale_factor * 0.9 * del / max_len)
+                    : scale_factor;
+            } else {
+                ds.quiver_scale = 1.0;
             }
             break;
         }
@@ -468,6 +564,8 @@ bool projectAxesChildSeries(
                     ds.contour_at_zmin = true;
                     ds.is_3d = dst.is_3d;
                 }
+            } else if (dst.is_3d) {
+                ds.is_3d = true;
             }
             if (!auto_clim_set && ds.c_max > ds.c_min) {
                 dst.c_lo = ds.c_min;
