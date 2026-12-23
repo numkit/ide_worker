@@ -423,7 +423,8 @@ void decimateSeries1DM4(
     keel::f64 x_hi,
     keel::Array<keel::f64>& out_x,
     keel::Array<keel::f64>& out_y,
-    bool& out_decimated
+    bool& out_decimated,
+    bool x_log
 ) {
     out_x.clear();
     out_y.clear();
@@ -443,6 +444,9 @@ void decimateSeries1DM4(
         const keel::usize ub = upperBoundX(xr, n, x_hi);
         i_start = (lb > 0u) ? (lb - 1u) : 0u;
         i_end = keel::min(n, ub + 1u);
+        if (x_log && i_start < i_end && xr.at(i_start) <= 0.0) {
+            i_start = keel::max(i_start, upperBoundX(xr, n, 0.0));
+        }
         if (i_start >= i_end) {
             return;
         }
@@ -460,8 +464,10 @@ void decimateSeries1DM4(
         return;
     }
 
-    // M4 index-bucket decimation: preserves (first, min_y, max_y, last) in exact sample order per bucket
+    // M4 bucket decimation: preserves (first, min_y, max_y, last) in exact sample order per bucket
     // plus NaN discontinuity markers so broken polylines never bridge across NaN gaps.
+    // On logarithmic X axes with monotonic X, buckets are spaced evenly in log10(X) so sparse
+    // low-frequency decades retain full resolution and single-bin peaks.
     out_decimated = true;
     const keel::usize num_buckets = target_buckets;
     out_x.reserve(num_buckets * 4u + 16u);
@@ -472,11 +478,39 @@ void decimateSeries1DM4(
         out_y.push_back(yr.at(idx));
     };
 
+    const bool use_log_buckets = x_log && monotonic_x && (i_end > i_start) && (xr.at(i_end - 1u) > 0.0);
+    keel::f64 log_lo = 0.0;
+    keel::f64 dlog = 0.0;
+    keel::usize cur = i_start;
+    if (use_log_buckets) {
+        const keel::f64 b0_x_raw = xr.at(i_start);
+        const keel::f64 b1_x_raw = xr.at(i_end - 1u);
+        const keel::f64 x0 = keel::max(1e-300, (x_lo > 0.0) ? keel::max(x_lo, b0_x_raw) : b0_x_raw);
+        const keel::f64 x1 = keel::max(x0 * (1.0 + 1e-12), (x_hi > x0) ? keel::min(x_hi, b1_x_raw) : b1_x_raw);
+        log_lo = keel::log10(x0);
+        dlog = (keel::log10(x1) - log_lo) / keel::as<keel::f64>(num_buckets);
+    }
+
     bool last_was_nan = false;
-    for (keel::usize b = 0u; b < num_buckets; ++b) {
-        const keel::usize b0 = i_start + (b * span_len) / num_buckets;
-        const keel::usize b1 = i_start + ((b + 1u) * span_len) / num_buckets;
-        if (b0 >= b1) continue;
+    auto processBucket = [&](keel::usize b0, keel::usize b1) {
+        if (use_log_buckets && (b1 - b0 <= 4u)) {
+            for (keel::usize i = b0; i < b1; ++i) {
+                const keel::f64 xv = xr.at(i);
+                const keel::f64 yv = yr.at(i);
+                if (!keel::is_finite(xv) || !keel::is_finite(yv)) {
+                    if (!last_was_nan && !out_x.empty()) {
+                        out_x.push_back(keel::Limits<keel::f64>::quiet_nan());
+                        out_y.push_back(keel::Limits<keel::f64>::quiet_nan());
+                        last_was_nan = true;
+                    }
+                } else {
+                    out_x.push_back(xv);
+                    out_y.push_back(yv);
+                    last_was_nan = false;
+                }
+            }
+            return;
+        }
 
         bool has_finite = false;
         bool saw_nan = false;
@@ -521,7 +555,7 @@ void decimateSeries1DM4(
                 out_y.push_back(keel::Limits<keel::f64>::quiet_nan());
                 last_was_nan = true;
             }
-            continue;
+            return;
         }
 
         if (saw_nan && first_idx > b0 && !last_was_nan && !out_x.empty()) {
@@ -553,6 +587,36 @@ void decimateSeries1DM4(
         } else {
             last_was_nan = false;
         }
+    };
+
+    for (keel::usize b = 0u; b < num_buckets; ++b) {
+        keel::usize b0 = 0u;
+        keel::usize b1 = 0u;
+        if (use_log_buckets) {
+            b0 = cur;
+            if (b + 1u == num_buckets) {
+                b1 = i_end;
+            } else {
+                const keel::f64 edge_x = keel::pow(10.0, log_lo + keel::as<keel::f64>(b + 1u) * dlog);
+                keel::usize lo = b0;
+                keel::usize hi = i_end;
+                while (lo < hi) {
+                    const keel::usize mid = lo + (hi - lo) / 2u;
+                    if (xr.at(mid) < edge_x) {
+                        lo = mid + 1u;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                b1 = lo;
+                cur = b1;
+            }
+        } else {
+            b0 = i_start + (b * span_len) / num_buckets;
+            b1 = i_start + ((b + 1u) * span_len) / num_buckets;
+        }
+        if (b0 >= b1) continue;
+        processBucket(b0, b1);
     }
 }
 

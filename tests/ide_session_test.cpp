@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <keel/format.h>
 #include <keel/fs.h>
 #include <keel/ipc.h>
 #include <keel/math.h>
@@ -3624,6 +3625,238 @@ TEST(IdeSessionTest, PolarScatterProjectsPointsSizesAndCData)
     EXPECT_EQ(le2.line_style, WireLineStyle::None);
     EXPECT_EQ(le2.face_mode, WireColorMode::Fixed);
     EXPECT_GT(le2.face_color.r, 200u);
+
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::ShutdownReq), req_id).is_ok());
+    (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
+    thr.value().join();
+}
+
+TEST(IdeSessionTest, LogSpaceM4DecimationPreservesSingleBinSpurs)
+{
+    keel::ipc::ChannelOptions opts{};
+    opts.magic = kIdeMagic;
+    auto pair = keel::ipc::IpcChannel::create_pair(opts);
+    ASSERT_TRUE(pair.is_ok());
+    keel::ipc::IpcChannel client = keel::move(pair.value().first);
+    keel::ipc::IpcChannel server_ch = keel::move(pair.value().second);
+
+    IdeSession session;
+    auto thr = keel::Thread::spawn([&]() { (void)session.runBlocking(server_ch); });
+    ASSERT_TRUE(thr.is_ok());
+
+    keel::u32 req_id = 1u;
+    EvalRequest ereq;
+    ereq.code = keel::String::from(
+        "N = 200000; f_hz = linspace(1, 5e5, N); "
+        "psd = -20 - 8 * log10(1 + f_hz / 400); "
+        "df = f_hz(2) - f_hz(1); "
+        "spurs = [50, 120, 4096, 345678]; "
+        "amps = [26, 22, 30, 28]; "
+        "for k = 1:length(spurs) "
+        "  si = max(1, min(N, round((spurs(k) - f_hz(1)) / df) + 1)); "
+        "  psd(si) = amps(k); "
+        "end; "
+        "semilogx(f_hz, psd); xlim([1 5e5]); ylim([-50 38]);"
+    );
+    ASSERT_TRUE(client.send(encode_eval_req(req_id, ereq).value()).is_ok());
+    auto em = waitForResponse(client, req_id++, IdeMsgType::EvalResp, 15000ULL);
+    auto er = decode_eval_resp(em.reply.bytes());
+    ASSERT_TRUE(er.is_ok());
+    ASSERT_TRUE(er.value().ok) << er.value().error_msg.c_str();
+    ASSERT_TRUE(em.figure_list.has_value());
+    ASSERT_FALSE(em.figure_list->figures.empty());
+    const keel::i32 fig_id = em.figure_list->current_figure_id;
+
+    FigureViewRequest vreq;
+    vreq.fig_node_id = fig_id;
+    vreq.viewport_w_px = 960u;
+    vreq.viewport_h_px = 480u;
+    ASSERT_TRUE(client.send(encode_figure_view_req(req_id, vreq).value()).is_ok());
+    auto vmsg = waitForResponse(client, req_id++, IdeMsgType::FigureViewResp, 10000ULL);
+    auto vr = decode_figure_view_resp(vmsg.reply.bytes());
+    ASSERT_TRUE(vr.is_ok());
+    ASSERT_EQ(vr.value().axes.size(), 1u);
+    const WireAxesData& ax = vr.value().axes[0u];
+    EXPECT_TRUE(ax.x_log);
+    ASSERT_EQ(ax.series.size(), 1u);
+    const WireSeriesData& s = ax.series[0u];
+    EXPECT_TRUE(s.decimated);
+    EXPECT_EQ(s.raw_point_count, 200000u);
+
+    bool saw50 = false, saw120 = false, saw4k = false, saw345k = false;
+    for (keel::usize i = 0u; i < s.y.size(); ++i) {
+        if (keel::abs(s.y[i] - 26.0) < 1e-6) saw50 = true;
+        if (keel::abs(s.y[i] - 22.0) < 1e-6) saw120 = true;
+        if (keel::abs(s.y[i] - 30.0) < 1e-6) saw4k = true;
+        if (keel::abs(s.y[i] - 28.0) < 1e-6) saw345k = true;
+    }
+    EXPECT_TRUE(saw50) << "50 Hz single-bin spur dropped";
+    EXPECT_TRUE(saw120) << "120 Hz single-bin spur dropped";
+    EXPECT_TRUE(saw4k) << "4096 Hz single-bin spur dropped";
+    EXPECT_TRUE(saw345k) << "345678 Hz single-bin spur dropped";
+
+    // Log-space O(log N) hit-test on exact 50 Hz and 345678 Hz spurs
+    {
+        FigureHitTestRequest hreq;
+        hreq.fig_node_id = fig_id;
+        hreq.axes_node_id = ax.node_id;
+        hreq.query_x = 50.0;
+        hreq.query_y = 26.0;
+        hreq.x_lo = 1.0; hreq.x_hi = 5e5;
+        hreq.y_lo = -50.0; hreq.y_hi = 38.0;
+        hreq.x_log = true;
+        ASSERT_TRUE(client.send(encode_figure_hit_test_req(req_id, hreq).value()).is_ok());
+        auto hm = waitForResponse(client, req_id++, IdeMsgType::FigureHitTestResp, 5000ULL);
+        auto hr = decode_figure_hit_test_resp(hm.reply.bytes());
+        ASSERT_TRUE(hr.is_ok());
+        EXPECT_TRUE(hr.value().found);
+        EXPECT_NEAR(hr.value().exact_y, 26.0, 1e-6);
+
+        hreq.query_x = 345678.0;
+        hreq.query_y = 28.0;
+        ASSERT_TRUE(client.send(encode_figure_hit_test_req(req_id, hreq).value()).is_ok());
+        auto hm2 = waitForResponse(client, req_id++, IdeMsgType::FigureHitTestResp, 5000ULL);
+        auto hr2 = decode_figure_hit_test_resp(hm2.reply.bytes());
+        ASSERT_TRUE(hr2.is_ok());
+        EXPECT_TRUE(hr2.value().found);
+        EXPECT_NEAR(hr2.value().exact_y, 28.0, 1e-6);
+    }
+
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::ShutdownReq), req_id).is_ok());
+    (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
+    thr.value().join();
+}
+
+TEST(IdeSessionTest, GraphicsStress1MScriptEndToEnd)
+{
+    const keel::String script_path = keel::String::from(
+        "C:/Users/User/Projects/numkit/bundle/examples/graphics_stress_1m.m");
+    auto script_res = keel::fs_read_text(script_path.as_ref());
+    ASSERT_TRUE(script_res.is_ok()) << "Missing graphics_stress_1m.m";
+
+    keel::ipc::ChannelOptions opts{};
+    opts.magic = kIdeMagic;
+    auto pair = keel::ipc::IpcChannel::create_pair(opts);
+    ASSERT_TRUE(pair.is_ok());
+    keel::ipc::IpcChannel client = keel::move(pair.value().first);
+    keel::ipc::IpcChannel server_ch = keel::move(pair.value().second);
+
+    IdeSession session;
+    auto thr = keel::Thread::spawn([&]() { (void)session.runBlocking(server_ch); });
+    ASSERT_TRUE(thr.is_ok());
+
+    keel::u32 req_id = 1u;
+    EvalRequest ereq;
+    ereq.code = keel::move(script_res.value());
+    const keel::u64 t0_eval = keel::monotonic_ns();
+    ASSERT_TRUE(client.send(encode_eval_req(req_id, ereq).value()).is_ok());
+    auto em = waitForResponse(client, req_id++, IdeMsgType::EvalResp, 60000ULL);
+    const keel::u64 eval_ms = (keel::monotonic_ns() - t0_eval) / 1000000ULL;
+    auto er = decode_eval_resp(em.reply.bytes());
+    ASSERT_TRUE(er.is_ok());
+    ASSERT_TRUE(er.value().ok) << er.value().error_msg.c_str();
+
+    keel::println("[STRESS-1M] Script eval total: {} ms", eval_ms);
+    for (keel::usize i = 0u; i < em.stdouts.size(); ++i) {
+        if (!em.stdouts[i].text.empty()) {
+            keel::print("{}", em.stdouts[i].text);
+        }
+    }
+    ASSERT_TRUE(em.figure_list.has_value());
+    ASSERT_EQ(em.figure_list->figures.size(), 5u);
+
+    for (keel::usize fi = 0u; fi < em.figure_list->figures.size(); ++fi) {
+        FigureViewRequest vreq;
+        vreq.fig_node_id = em.figure_list->figures[fi].node_id;
+        vreq.viewport_w_px = 1280u;
+        vreq.viewport_h_px = 720u;
+        const keel::u64 t0_proj = keel::monotonic_ns();
+        ASSERT_TRUE(client.send(encode_figure_view_req(req_id, vreq).value()).is_ok());
+        auto vmsg = waitForResponse(client, req_id++, IdeMsgType::FigureViewResp, 15000ULL);
+        const keel::u64 proj_ms = (keel::monotonic_ns() - t0_proj) / 1000000ULL;
+        auto vr = decode_figure_view_resp(vmsg.reply.bytes());
+        ASSERT_TRUE(vr.is_ok());
+        EXPECT_TRUE(vr.value().ok);
+        EXPECT_FALSE(vr.value().axes.empty());
+        keel::usize total_wire_pts = 0u;
+        for (keel::usize ai = 0u; ai < vr.value().axes.size(); ++ai) {
+            const auto& ax = vr.value().axes[ai];
+            for (keel::usize si = 0u; si < ax.series.size(); ++si) {
+                total_wire_pts += ax.series[si].x.size() + ax.series[si].z.size() + ax.series[si].image_pixels.size();
+            }
+        }
+        keel::println("[STRESS-1M] Fig {} ('{}'): axes={}, proj={} ms, wire_elems={}",
+            fi + 1u, vr.value().name, vr.value().axes.size(), proj_ms, total_wire_pts);
+        if (fi == 0u) {
+            // Verify Fig 1 subplot 1 preserves +/-4.6 single-sample spikes
+            ASSERT_FALSE(vr.value().axes.empty());
+            ASSERT_FALSE(vr.value().axes[0u].series.empty());
+            const auto& s1 = vr.value().axes[0u].series[0u];
+            keel::usize pos_spikes = 0u, neg_spikes = 0u;
+            for (keel::usize k = 0u; k < s1.y.size(); ++k) {
+                if (keel::abs(s1.y[k] - 4.6) < 1e-6) ++pos_spikes;
+                if (keel::abs(s1.y[k] + 4.6) < 1e-6) ++neg_spikes;
+            }
+            EXPECT_EQ(pos_spikes, 6u);
+            EXPECT_EQ(neg_spikes, 6u);
+        }
+        if (fi == 1u) {
+            // Verify Fig 2 1M scatter hit-test returns exact CData
+            ASSERT_FALSE(vr.value().axes.empty());
+            FigureHitTestRequest hreq;
+            hreq.fig_node_id = vr.value().fig_node_id;
+            hreq.axes_node_id = vr.value().axes[0u].node_id;
+            hreq.query_x = 0.0;
+            hreq.query_y = 0.0;
+            hreq.x_lo = -4.8; hreq.x_hi = 4.8;
+            hreq.y_lo = -4.8; hreq.y_hi = 4.8;
+            ASSERT_TRUE(client.send(encode_figure_hit_test_req(req_id, hreq).value()).is_ok());
+            auto hm = waitForResponse(client, req_id++, IdeMsgType::FigureHitTestResp, 5000ULL);
+            auto hr = decode_figure_hit_test_resp(hm.reply.bytes());
+            ASSERT_TRUE(hr.is_ok());
+            EXPECT_TRUE(hr.value().found);
+            EXPECT_TRUE(hr.value().has_c);
+        }
+        if (fi == 2u) {
+            // Verify Fig 3 pcolor has EdgeColor='none' and O(log R + log C) hit-test returns exact C
+            ASSERT_GE(vr.value().axes.size(), 2u);
+            ASSERT_FALSE(vr.value().axes[1u].series.empty());
+            EXPECT_EQ(vr.value().axes[1u].series[0u].edge_mode, WireColorMode::None);
+            FigureHitTestRequest hreq;
+            hreq.fig_node_id = vr.value().fig_node_id;
+            hreq.axes_node_id = vr.value().axes[1u].node_id;
+            hreq.query_x = 0.5;
+            hreq.query_y = -0.5;
+            hreq.x_lo = -3.0; hreq.x_hi = 3.0;
+            hreq.y_lo = -3.0; hreq.y_hi = 3.0;
+            const keel::u64 t0_ht = keel::monotonic_ns();
+            ASSERT_TRUE(client.send(encode_figure_hit_test_req(req_id, hreq).value()).is_ok());
+            auto hm = waitForResponse(client, req_id++, IdeMsgType::FigureHitTestResp, 5000ULL);
+            const keel::u64 ht_ms = (keel::monotonic_ns() - t0_ht) / 1000000ULL;
+            auto hr = decode_figure_hit_test_resp(hm.reply.bytes());
+            ASSERT_TRUE(hr.is_ok());
+            EXPECT_TRUE(hr.value().found);
+            EXPECT_TRUE(hr.value().has_c);
+            keel::println("[STRESS-1M] Fig 3 600x600 pcolor hit-test: {} ms (c={:.4f})", ht_ms, hr.value().exact_c);
+        }
+        if (fi == 4u) {
+            // Verify Fig 5 semilogx preserves all 4 single-bin spurs
+            ASSERT_FALSE(vr.value().axes.empty());
+            ASSERT_FALSE(vr.value().axes[0u].series.empty());
+            const auto& s5 = vr.value().axes[0u].series[0u];
+            bool saw50 = false, saw120 = false, saw4k = false, saw345k = false;
+            for (keel::usize k = 0u; k < s5.y.size(); ++k) {
+                if (keel::abs(s5.y[k] - 26.0) < 1e-6) saw50 = true;
+                if (keel::abs(s5.y[k] - 22.0) < 1e-6) saw120 = true;
+                if (keel::abs(s5.y[k] - 30.0) < 1e-6) saw4k = true;
+                if (keel::abs(s5.y[k] - 28.0) < 1e-6) saw345k = true;
+            }
+            EXPECT_TRUE(saw50) << "Fig 5 50 Hz spur dropped";
+            EXPECT_TRUE(saw120) << "Fig 5 120 Hz spur dropped";
+            EXPECT_TRUE(saw4k) << "Fig 5 4096 Hz spur dropped";
+            EXPECT_TRUE(saw345k) << "Fig 5 345678 Hz spur dropped";
+        }
+    }
 
     ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::ShutdownReq), req_id).is_ok());
     (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);

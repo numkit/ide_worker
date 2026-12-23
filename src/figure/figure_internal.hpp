@@ -210,7 +210,8 @@ void decimateSeries1DM4(
     keel::f64 x_hi,
     keel::Array<keel::f64>& out_x,
     keel::Array<keel::f64>& out_y,
-    bool& out_decimated
+    bool& out_decimated,
+    bool x_log = false
 );
 void decimateScatter2D(
     const FastVecReader& xr,

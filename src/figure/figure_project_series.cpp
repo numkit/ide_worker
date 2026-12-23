@@ -58,7 +58,7 @@ bool projectAxesChildSeries(
                     ds.z.push_back(zr.at(k));
                 }
             } else {
-                decimateSeries1DM4(xr, yr, plot_w_px, !dst.polar, dst.x_lo, dst.x_hi, ds.x, ds.y, ds.decimated);
+                decimateSeries1DM4(xr, yr, plot_w_px, !dst.polar, dst.x_lo, dst.x_hi, ds.x, ds.y, ds.decimated, dst.x_log);
             }
             break;
         }
@@ -81,7 +81,7 @@ bool projectAxesChildSeries(
                     ds.z.push_back(zr.at(k));
                 }
             } else {
-                decimateSeries1DM4(xr, yr, plot_w_px, !dst.polar, dst.x_lo, dst.x_hi, ds.x, ds.y, ds.decimated);
+                decimateSeries1DM4(xr, yr, plot_w_px, !dst.polar, dst.x_lo, dst.x_hi, ds.x, ds.y, ds.decimated, dst.x_log);
             }
             break;
         }
@@ -134,7 +134,7 @@ bool projectAxesChildSeries(
             const FastVecReader yr = FastVecReader::fromValue(yv);
             const FastVecReader xr = FastVecReader::fromValue(xv, yr.len);
             ds.raw_point_count = keel::min(xr.len, yr.len);
-            decimateSeries1DM4(xr, yr, plot_w_px, !dst.polar, dst.x_lo, dst.x_hi, ds.x, ds.y, ds.decimated);
+            decimateSeries1DM4(xr, yr, plot_w_px, !dst.polar, dst.x_lo, dst.x_hi, ds.x, ds.y, ds.decimated, dst.x_log);
             break;
         }
         case gfx::ClassId::Stem: {
@@ -164,7 +164,7 @@ bool projectAxesChildSeries(
                 }
             } else {
                 ds.raw_point_count = keel::min(xr.len, yr.len);
-                decimateSeries1DM4(xr, yr, plot_w_px, !dst.polar, dst.x_lo, dst.x_hi, ds.x, ds.y, ds.decimated);
+                decimateSeries1DM4(xr, yr, plot_w_px, !dst.polar, dst.x_lo, dst.x_hi, ds.x, ds.y, ds.decimated, dst.x_log);
             }
             break;
         }
@@ -179,7 +179,7 @@ bool projectAxesChildSeries(
                 const keel::f64 bv = propScalar(scene, cid, "BaseValue", mr);
                 if (keel::is_finite(bv)) ds.base_value = bv;
             }
-            decimateSeries1DM4(xr, yr, plot_w_px, !dst.polar, dst.x_lo, dst.x_hi, ds.x, ds.y, ds.decimated);
+            decimateSeries1DM4(xr, yr, plot_w_px, !dst.polar, dst.x_lo, dst.x_hi, ds.x, ds.y, ds.decimated, dst.x_log);
             break;
         }
         case gfx::ClassId::ErrorBar: {
