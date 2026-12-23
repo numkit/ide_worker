@@ -3995,3 +3995,113 @@ TEST(IdeSessionTest, LinkedLinePrefetchAndGrid2DCacheInvalidation)
     (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
     thr.value().join();
 }
+
+TEST(IdeSessionTest, SingleThreadProcessFrameOutOfBandInterruptAndFigureAck)
+{
+    keel::ipc::ChannelOptions opts{};
+    opts.magic = kIdeMagic;
+    auto pair = keel::ipc::IpcChannel::create_pair(opts);
+    ASSERT_TRUE(pair.is_ok());
+
+    keel::ipc::IpcChannel client = keel::move(pair.value().first);
+    keel::ipc::IpcChannel server = keel::move(pair.value().second);
+
+    IdeSession session;
+    auto thr = keel::Thread::spawn([&]() {
+        for (;;) {
+            auto rx = server.recv();
+            if (rx.is_err()) {
+                break;
+            }
+            if (!session.processFrame(rx.value(), server)) {
+                break;
+            }
+        }
+    }, "ide-single-thread-worker");
+    ASSERT_TRUE(thr.is_ok());
+
+    keel::u32 req_id = 1u;
+
+    const keel::u32 eval_id = req_id++;
+    EvalRequest ereq;
+    ereq.code = keel::String::from(
+        "h = figure; p = plot(1:10); drawnow; "
+        "k_iter = 0; "
+        "while ishandle(h); "
+        "  k_iter = k_iter + 1; "
+        "  pause(0.005); "
+        "  set(p, 'YData', (1:10) + k_iter); "
+        "  drawnow; "
+        "end"
+    );
+    ereq.emit_workspace_snap = true;
+    ASSERT_TRUE(client.send(encode_eval_req(eval_id, ereq).value()).is_ok());
+
+    keel::sleep_ms(40u);
+
+    const keel::u32 ack_id = req_id++;
+    ASSERT_TRUE(client.send(encode_figure_frame_ack_req(ack_id, 1u).value()).is_ok());
+
+    client.signal_interrupt();
+    const keel::u32 cancel_id = req_id++;
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::CancelReq), cancel_id).is_ok());
+
+    bool saw_eval_resp = false;
+    bool saw_error_resp = false;
+    bool saw_cancel_pong = false;
+    EvalResponse eval_resp;
+    keel::Optional<WorkspaceSnapResponse> last_ws;
+
+    const keel::u64 deadline = keel::monotonic_ns() + 5000ULL * 1000000ULL;
+    while (!(saw_eval_resp && saw_cancel_pong) && keel::monotonic_ns() < deadline) {
+        auto rx = client.recv_timeout(200ULL);
+        if (rx.is_err()) {
+            continue;
+        }
+        const keel::ipc::Frame& f = rx.value();
+        const IdeMsgType mt = static_cast<IdeMsgType>(f.msg_type);
+        if (mt == IdeMsgType::EvalResp && f.request_id == eval_id) {
+            auto er = decode_eval_resp(f.bytes());
+            ASSERT_TRUE(er.is_ok());
+            eval_resp = keel::move(er.value());
+            saw_eval_resp = true;
+        } else if (mt == IdeMsgType::PongResp && f.request_id == cancel_id) {
+            saw_cancel_pong = true;
+        } else if (mt == IdeMsgType::WorkspaceSnapResp) {
+            auto ws = decode_workspace_snap(f.bytes());
+            if (ws.is_ok()) {
+                last_ws = keel::move(ws.value());
+            }
+        } else if (mt == IdeMsgType::ErrorResp) {
+            saw_error_resp = true;
+        }
+    }
+
+    EXPECT_TRUE(saw_eval_resp);
+    EXPECT_TRUE(saw_cancel_pong);
+    EXPECT_FALSE(saw_error_resp);
+    EXPECT_FALSE(eval_resp.ok);
+    EXPECT_TRUE(eval_resp.cancelled);
+    ASSERT_TRUE(last_ws.has_value());
+    EXPECT_NE(findVar(*last_ws, "k_iter"), nullptr);
+
+    // Ensure queued CancelReq did not poison the next evaluation.
+    const keel::u32 next_id = req_id++;
+    EvalRequest next_req;
+    next_req.code = keel::String::from("after_stop = 77;");
+    next_req.emit_workspace_snap = true;
+    ASSERT_TRUE(client.send(encode_eval_req(next_id, next_req).value()).is_ok());
+    auto next_msg = waitForResponse(client, next_id, IdeMsgType::EvalResp, 5000ULL);
+    auto next_er = decode_eval_resp(next_msg.reply.bytes());
+    ASSERT_TRUE(next_er.is_ok());
+    EXPECT_TRUE(next_er.value().ok);
+    EXPECT_FALSE(next_er.value().cancelled);
+    ASSERT_TRUE(next_msg.workspace.has_value());
+    const auto* av = findVar(*next_msg.workspace, "after_stop");
+    ASSERT_NE(av, nullptr);
+    EXPECT_EQ(av->preview, "77");
+
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::ShutdownReq), req_id).is_ok());
+    (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
+    thr.value().join();
+}

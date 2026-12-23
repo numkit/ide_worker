@@ -149,6 +149,7 @@ void IdeSession::Impl::finishDebugTransition(
         pushFigureListIfChanged(channel);
     }
     endEvalTelemetryWindow(channel);
+    pushVfsDeltaIfEnabled(channel);
 
     if (emit_resp) {
         auto rf = encode_debug_state_resp(req_id, resp);

@@ -49,7 +49,7 @@ bool projectAxesChildSeries(
                 ds.is_3d = true;
                 dst.is_3d = true;
                 const FastVecReader zr = FastVecReader::fromValue(zv);
-                const keel::usize n3 = keel::min(ds.raw_point_count, zr.len);
+                const keel::usize n3 = keel::min<keel::usize>(keel::as<keel::usize>(ds.raw_point_count), zr.len);
                 const keel::usize stride = keel::max<keel::usize>(1u, n3 / 16000u);
                 ds.decimated = (stride > 1u);
                 for (keel::usize k = 0u; k < n3; k += stride) {
@@ -72,7 +72,7 @@ bool projectAxesChildSeries(
                 ds.is_3d = true;
                 dst.is_3d = true;
                 const FastVecReader zr = FastVecReader::fromArray(alv.z);
-                const keel::usize n3 = keel::min(ds.raw_point_count, zr.len);
+                const keel::usize n3 = keel::min<keel::usize>(keel::as<keel::usize>(ds.raw_point_count), zr.len);
                 const keel::usize stride = keel::max<keel::usize>(1u, n3 / 16000u);
                 ds.decimated = (stride > 1u);
                 for (keel::usize k = 0u; k < n3; k += stride) {

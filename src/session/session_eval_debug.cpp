@@ -204,6 +204,7 @@ void IdeSession::Impl::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcCha
         if (!ereq.emit_workspace_snap) {
             endEvalTelemetryWindow(channel);
         }
+        pushVfsDeltaIfEnabled(channel);
         auto rf = encode_eval_resp(req.request_id, resp);
         if (rf.is_ok()) keel::discard(channel.send(rf.value()));
         return;
@@ -293,6 +294,7 @@ void IdeSession::Impl::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcCha
         }
         pushCwdIfChanged(prev_cwd.as_ref(), channel);
         pushSearchPathIfChanged(prev_paths.as_ref(), channel);
+        pushVfsDeltaIfEnabled(channel);
 
         auto rf = encode_eval_resp(req.request_id, resp);
         if (rf.is_ok()) {
@@ -384,6 +386,7 @@ void IdeSession::Impl::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcCha
     }
 
     endEvalTelemetryWindow(channel);
+    pushVfsDeltaIfEnabled(channel);
 
     auto rf = encode_eval_resp(req.request_id, resp);
     if (rf.is_ok()) {

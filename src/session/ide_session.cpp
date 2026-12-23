@@ -30,6 +30,15 @@ IdeSession::Impl::Impl()
     engine_.setIdleSliceHook([this]() {
         onIdleSliceDuringEval();
     });
+    engine_.setCancelPollHook([this]() -> bool {
+        if (activeHub_ != nullptr) {
+            return false;
+        }
+        if (activeEvalChannel_ != nullptr && activeEvalChannel_->is_open()) {
+            return activeEvalChannel_->poll_interrupt();
+        }
+        return false;
+    });
 }
 
 IdeSession::Impl::~Impl() {
@@ -165,6 +174,25 @@ IdeSession::~IdeSession() = default;
 StandardEngine& IdeSession::engine() noexcept { return impl_->engine_; }
 const StandardEngine& IdeSession::engine() const noexcept { return impl_->engine_; }
 
+void IdeSession::Impl::pushVfsDeltaIfEnabled(keel::ipc::IpcChannel& channel) {
+    if (!vfsSyncEnabled_) {
+        return;
+    }
+    keel::Array<keel::ipc::Frame> frames;
+    if (!vfsTracker_.captureDeltaFrames(IdeMsgType::VfsSyncEvt, 0u, frames)) {
+        return;
+    }
+    for (keel::usize i = 0u; i < frames.size(); ++i) {
+        keel::discard(channel.send(frames[i]));
+    }
+}
+
+void IdeSession::setVfsSandboxRoot(keel::StringRef root) {
+    impl_->vfsTracker_.setSandboxRoot(root);
+    impl_->vfsTracker_.reset();
+    impl_->vfsSyncEnabled_ = true;
+}
+
 bool IdeSession::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel) {
     return impl_->processFrame(req, channel);
 }
@@ -177,12 +205,25 @@ keel::i32 IdeSession::runBlocking(keel::ipc::IpcChannel& channel) {
 bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel) {
     const IdeMsgType mt = static_cast<IdeMsgType>(req.msg_type);
     switch (mt) {
+    case IdeMsgType::VfsSyncReq: {
+        if (!vfsSyncEnabled_) {
+            vfsSyncEnabled_ = true;
+            vfsTracker_.seedBaselineFromDisk();
+        }
+        const auto summary = vfsTracker_.applySyncFrame(req.bytes());
+        if (summary.scripts_changed) {
+            refreshResolverSnapshot();
+        }
+        return true;
+    }
     case IdeMsgType::PingReq: {
         keel::discard(channel.send(keel::to_underlying(IdeMsgType::PongResp), req.request_id));
         return true;
     }
     case IdeMsgType::CancelReq: {
-        engine_.requestCancel();
+        if (evalRunning_.load(keel::MemoryOrder::Acquire)) {
+            engine_.requestCancel();
+        }
         keel::discard(channel.send(keel::to_underlying(IdeMsgType::PongResp), req.request_id));
         return true;
     }
@@ -375,6 +416,7 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
             ok = false;
             err_msg = keel::String::from("Failed to set working directory");
         }
+        pushVfsDeltaIfEnabled(channel);
         pushCwd(req.request_id, ok, err_msg.as_ref(), channel, /*broadcast_others=*/ok);
         return true;
     }
@@ -496,6 +538,9 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
         handleOpenClientEndpoint(req, channel);
         return true;
     }
+    case IdeMsgType::FigureFrameAckReq: {
+        return true;
+    }
     case IdeMsgType::GetFigureListReq: {
         pushFigureList(req.request_id, channel);
         return true;
@@ -559,6 +604,7 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
             return true;
         }
         const FigureExportResponse resp = handleFigureExport(engine_, dec.value());
+        pushVfsDeltaIfEnabled(channel);
         auto f = encode_figure_export_resp(req.request_id, resp);
         if (f.is_ok()) {
             keel::discard(channel.send(f.value()));

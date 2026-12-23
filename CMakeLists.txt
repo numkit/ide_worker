@@ -68,7 +68,7 @@ if(NOT TARGET keel::ipc)
     FetchContent_Declare(
         keel_ipc
         GIT_REPOSITORY https://github.com/keelcpp/ipc.git
-        GIT_TAG        a60d870e83b1b213caf1937e3b26f61b34c2041a
+        GIT_TAG        ce9cdc8b7196b876b23e6cdb056ecf454462f252
     )
     FetchContent_MakeAvailable(keel_ipc)
 endif()

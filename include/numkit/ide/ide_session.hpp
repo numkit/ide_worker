@@ -18,6 +18,9 @@ public:
     [[nodiscard]] StandardEngine& engine() noexcept;
     [[nodiscard]] const StandardEngine& engine() const noexcept;
 
+    /// Configures an isolated sandbox root for NKIP incremental VFS sync (primarily for tests).
+    void setVfsSandboxRoot(keel::StringRef root);
+
     /// Process a single incoming protocol frame synchronously.
     /// Returns false when `ShutdownReq` was handled and the session should stop.
     bool processFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel);

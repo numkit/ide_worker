@@ -2,6 +2,7 @@
 
 #include "workspace/symbol_definition.hpp"
 #include <numkit/ide/ide_session.hpp>
+#include <numkit/ide/ide_vfs_sync.hpp>
 
 #include <keel/array.h>
 #include <keel/atomic.h>
@@ -222,9 +223,13 @@ struct IdeSession::Impl {
     MultiClientHub* activeHub_ = nullptr;
     mutable keel::Mutex resolverSnapMutex_{};
     SymbolResolverSnapshot resolverSnap_{};
+    bool vfsSyncEnabled_ = false;
+    VfsSyncTracker vfsTracker_{};
 
     Impl();
     ~Impl();
+
+    void pushVfsDeltaIfEnabled(keel::ipc::IpcChannel& channel);
 
     void refreshResolverSnapshot();
     [[nodiscard]] SymbolResolverSnapshot copyResolverSnapshot() const;
