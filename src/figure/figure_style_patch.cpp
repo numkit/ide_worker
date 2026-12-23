@@ -123,7 +123,7 @@ case 0u: { // ResetCategory
         setSuperTitleVisible(scene, fig_id, fe.baseline.super_title_visible, mr);
     }
     for (keel::usize i = 0u; i < targets.size(); ++i) {
-        resetSingleAxesToBaseline(scene, fig_id, targets[i], cat, req.axes_node_id < 0, mr);
+        resetSingleAxesToBaseline(scene, fig_id, targets[i], cat, req.axes_node_id < 0, mr, mask);
     }
     break;
 }

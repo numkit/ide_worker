@@ -457,53 +457,64 @@ keel::StringRef lineStyleCode(keel::u8 u8_style) noexcept {
 }
 
 
-void resetSingleAxesToBaseline(gfx::GraphicsScene& scene, gfx::NodeId fig_id, gfx::NodeId ax_id, keel::u8 cat, bool is_fig_scope, keel::Allocator* mr) {
+void resetSingleAxesToBaseline(gfx::GraphicsScene& scene, gfx::NodeId fig_id, gfx::NodeId ax_id, keel::u8 cat, bool is_fig_scope, keel::Allocator* mr, keel::u8 axis_mask) {
     worker_detail::AxesRegEntry& ae = worker_detail::getOrCreateAxesEntry(scene, fig_id, ax_id);
     const auto& b = ae.baseline;
     const gfx::ClassId cls = scene.classOf(ax_id);
 
     if (cat == 0u || cat == 1u) { // All / Fit
+        const keel::u8 m = (cat == 0u) ? 0x3Fu : axis_mask;
         if (cls == gfx::ClassId::PolarAxes) {
-            if (worker_detail::eqNoCase(b.rlim_mode.as_ref(), "auto") || b.rlim.isEmpty()) {
-                scene.setProperty(ax_id, "RLimMode", Value::fromString("auto", mr), mr);
-                scene.recomputeAxesAutoLimits(ax_id, mr);
-            } else {
-                scene.setProperty(ax_id, "RLim", b.rlim, mr);
+            if ((m & (1u << 4)) != 0u) {
+                if (worker_detail::eqNoCase(b.rlim_mode.as_ref(), "auto") || b.rlim.isEmpty()) {
+                    scene.setProperty(ax_id, "RLimMode", Value::fromString("auto", mr), mr);
+                    scene.recomputeAxesAutoLimits(ax_id, mr);
+                } else {
+                    scene.setProperty(ax_id, "RLim", b.rlim, mr);
+                }
             }
         } else if (cls == gfx::ClassId::Axes) {
-            if (!b.x_limit_method.empty()) scene.setProperty(ax_id, "XLimitMethod", Value::fromString(b.x_limit_method, mr), mr);
-            if (!b.y_limit_method.empty()) scene.setProperty(ax_id, "YLimitMethod", Value::fromString(b.y_limit_method, mr), mr);
-            if (!b.z_limit_method.empty()) scene.setProperty(ax_id, "ZLimitMethod", Value::fromString(b.z_limit_method, mr), mr);
-            if (worker_detail::eqNoCase(b.xlim_mode.as_ref(), "auto") || b.xlim.isEmpty()) {
-                scene.setProperty(ax_id, "XLimMode", Value::fromString("auto", mr), mr);
-            } else {
-                scene.setProperty(ax_id, "XLim", b.xlim, mr);
-            }
-            const gfx::NodeId yl = scene.rulerId(ax_id, 'y');
-            if (yl != gfx::kInvalidNodeId) {
-                if (worker_detail::eqNoCase(b.ylim_mode.as_ref(), "auto") || b.ylim.isEmpty()) {
-                    scene.setProperty(yl, "LimitsMode", Value::fromString("auto", mr), mr);
+            if ((m & (1u << 0)) != 0u) {
+                if (!b.x_limit_method.empty()) scene.setProperty(ax_id, "XLimitMethod", Value::fromString(b.x_limit_method, mr), mr);
+                if (worker_detail::eqNoCase(b.xlim_mode.as_ref(), "auto") || b.xlim.isEmpty()) {
+                    scene.setProperty(ax_id, "XLimMode", Value::fromString("auto", mr), mr);
                 } else {
-                    scene.setProperty(yl, "Limits", b.ylim, mr);
-                }
-            } else {
-                if (worker_detail::eqNoCase(b.ylim_mode.as_ref(), "auto") || b.ylim.isEmpty()) {
-                    scene.setProperty(ax_id, "YLimMode", Value::fromString("auto", mr), mr);
-                } else {
-                    scene.setProperty(ax_id, "YLim", b.ylim, mr);
+                    scene.setProperty(ax_id, "XLim", b.xlim, mr);
                 }
             }
-            if (const gfx::NodeId yr = scene.rulerId(ax_id, 'Y'); yr != gfx::kInvalidNodeId) {
-                if (worker_detail::eqNoCase(b.y2lim_mode.as_ref(), "auto") || b.y2lim.isEmpty()) {
-                    scene.setProperty(yr, "LimitsMode", Value::fromString("auto", mr), mr);
+            if ((m & (1u << 1)) != 0u) {
+                if (!b.y_limit_method.empty()) scene.setProperty(ax_id, "YLimitMethod", Value::fromString(b.y_limit_method, mr), mr);
+                const gfx::NodeId yl = scene.rulerId(ax_id, 'y');
+                if (yl != gfx::kInvalidNodeId) {
+                    if (worker_detail::eqNoCase(b.ylim_mode.as_ref(), "auto") || b.ylim.isEmpty()) {
+                        scene.setProperty(yl, "LimitsMode", Value::fromString("auto", mr), mr);
+                    } else {
+                        scene.setProperty(yl, "Limits", b.ylim, mr);
+                    }
                 } else {
-                    scene.setProperty(yr, "Limits", b.y2lim, mr);
+                    if (worker_detail::eqNoCase(b.ylim_mode.as_ref(), "auto") || b.ylim.isEmpty()) {
+                        scene.setProperty(ax_id, "YLimMode", Value::fromString("auto", mr), mr);
+                    } else {
+                        scene.setProperty(ax_id, "YLim", b.ylim, mr);
+                    }
                 }
             }
-            if (worker_detail::eqNoCase(b.zlim_mode.as_ref(), "auto") || b.zlim.isEmpty()) {
-                scene.setProperty(ax_id, "ZLimMode", Value::fromString("auto", mr), mr);
-            } else {
-                scene.setProperty(ax_id, "ZLim", b.zlim, mr);
+            if ((m & (1u << 2)) != 0u) {
+                if (const gfx::NodeId yr = scene.rulerId(ax_id, 'Y'); yr != gfx::kInvalidNodeId) {
+                    if (worker_detail::eqNoCase(b.y2lim_mode.as_ref(), "auto") || b.y2lim.isEmpty()) {
+                        scene.setProperty(yr, "LimitsMode", Value::fromString("auto", mr), mr);
+                    } else {
+                        scene.setProperty(yr, "Limits", b.y2lim, mr);
+                    }
+                }
+            }
+            if ((m & (1u << 3)) != 0u) {
+                if (!b.z_limit_method.empty()) scene.setProperty(ax_id, "ZLimitMethod", Value::fromString(b.z_limit_method, mr), mr);
+                if (worker_detail::eqNoCase(b.zlim_mode.as_ref(), "auto") || b.zlim.isEmpty()) {
+                    scene.setProperty(ax_id, "ZLimMode", Value::fromString("auto", mr), mr);
+                } else {
+                    scene.setProperty(ax_id, "ZLim", b.zlim, mr);
+                }
             }
             scene.recomputeAxesAutoLimits(ax_id, mr);
         }

@@ -165,7 +165,7 @@ void captureAxesBaselineIfNeeded(const gfx::GraphicsScene& scene, gfx::NodeId fi
 void collectFigureTargetAxes(const gfx::GraphicsScene& scene, gfx::NodeId fig_id, gfx::NodeId requested_ax_id, keel::Array<gfx::NodeId>& out);
 void setSuperTitleVisible(gfx::GraphicsScene& scene, gfx::NodeId fig_id, bool vis, keel::Allocator* mr);
 keel::StringRef lineStyleCode(keel::u8 u8_style) noexcept;
-void resetSingleAxesToBaseline(gfx::GraphicsScene& scene, gfx::NodeId fig_id, gfx::NodeId ax_id, keel::u8 cat, bool is_fig_scope, keel::Allocator* mr);
+void resetSingleAxesToBaseline(gfx::GraphicsScene& scene, gfx::NodeId fig_id, gfx::NodeId ax_id, keel::u8 cat, bool is_fig_scope, keel::Allocator* mr, keel::u8 axis_mask = 0x3Fu);
 void applyFigureStylePatch(gfx::GraphicsScene& scene, const FigureInteractRequest& req, keel::Allocator* mr, FigureInteractResponse& resp);
 
 } // namespace numkit::ide::worker_detail
