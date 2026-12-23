@@ -158,6 +158,7 @@ keel::u64 currentSceneGeneration(const StandardEngine& engine) noexcept {
 
 FigureListResponse buildFigureListResponse(const StandardEngine& engine) {
     const gfx::GraphicsScene& scene = numkit::gfx::scene(engine);
+    worker_detail::pruneGrid2DCacheForScene(scene);
     const keel::u64 ui_gen = worker_detail::uiPatchGeneration(scene);
     FigureListResponse resp;
     resp.scene_generation = scene.generation() + ui_gen;

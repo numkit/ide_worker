@@ -3975,6 +3975,22 @@ TEST(IdeSessionTest, LinkedLinePrefetchAndGrid2DCacheInvalidation)
     ASSERT_FALSE(v3.axes[1u].series[0u].cdata.empty());
     EXPECT_NEAR(v3.axes[1u].series[0u].cdata[0u], 5.0, 1e-9);
 
+    // close all + GetFigureListReq cleanly prunes cached 2D surface tiles when zero figures remain
+    EvalRequest creq;
+    creq.code = keel::String::from("close all;");
+    ASSERT_TRUE(client.send(encode_eval_req(req_id, creq).value()).is_ok());
+    auto cm = waitForResponse(client, req_id++, IdeMsgType::EvalResp, 15000ULL);
+    auto cr = decode_eval_resp(cm.reply.bytes());
+    ASSERT_TRUE(cr.is_ok() && cr.value().ok);
+    ASSERT_TRUE(cm.figure_list.has_value());
+    EXPECT_TRUE(cm.figure_list->figures.empty());
+
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::GetFigureListReq), req_id).is_ok());
+    auto fl_msg = waitForResponse(client, req_id++, IdeMsgType::FigureListResp);
+    auto fl_dec = decode_figure_list_resp(fl_msg.reply.bytes());
+    ASSERT_TRUE(fl_dec.is_ok());
+    EXPECT_TRUE(fl_dec.value().figures.empty());
+
     ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::ShutdownReq), req_id).is_ok());
     (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
     thr.value().join();
