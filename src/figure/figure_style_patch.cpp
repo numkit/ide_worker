@@ -627,12 +627,12 @@ case 26u: { // FitCLim
                 if (ch_cls == gfx::ClassId::Image) {
                     if (!scene.hasProperty(cid, "CData")) continue;
                     const Value cd = scene.getProperty(cid, "CData", mr);
-                    if (cd.dims().ndim() >= 3u && cd.dims().dim(2u) == 3u) continue;
+                    if (cd.dims().ndim() >= 3 && cd.dims().dim(2) == 3u) continue;
                     accValues(cd, lo, hi, found);
                 } else if (ch_cls == gfx::ClassId::Surface ||
                            ch_cls == gfx::ClassId::Contour) {
                     const Value* ecd = scene.peekExplicitProperty(cid, "CData");
-                    if (ecd != nullptr && !ecd->isEmpty() && !(ecd->dims().ndim() >= 3u && ecd->dims().dim(2u) == 3u)) {
+                    if (ecd != nullptr && !ecd->isEmpty() && !(ecd->dims().ndim() >= 3 && ecd->dims().dim(2) == 3u)) {
                         accValues(*ecd, lo, hi, found);
                     } else if (scene.hasProperty(cid, "ZData")) {
                         accValues(scene.getProperty(cid, "ZData", mr), lo, hi, found);
@@ -640,7 +640,7 @@ case 26u: { // FitCLim
                 } else if (ch_cls == gfx::ClassId::Scatter || ch_cls == gfx::ClassId::Patch) {
                     const Value* ecd = scene.peekExplicitProperty(cid, "CData");
                     if (ecd != nullptr && ecd->isNumeric() && !ecd->isEmpty() && ecd->numel() != 3u &&
-                        !(ecd->dims().ndim() >= 2u && ecd->dims().cols() == 3u)) {
+                        !(ecd->dims().ndim() >= 2 && ecd->dims().cols() == 3u)) {
                         accValues(*ecd, lo, hi, found);
                     }
                 }
