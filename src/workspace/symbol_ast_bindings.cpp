@@ -8,7 +8,7 @@
 #include <keel/fs.h>
 #include <keel/sync.h>
 #include <keel/time.h>
-#include <numkit/engine/parser.hpp>
+#include <numkit/engine/m_parser.hpp>
 
 namespace numkit::ide::symdef_detail {
 
