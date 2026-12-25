@@ -8,6 +8,7 @@
 #include <keel/fs.h>
 #include <keel/math.h>
 #include <keel/memory.h>
+#include <keel/static_array.h>
 #include <keel/string.h>
 
 #include <keel/imagefile.h>
@@ -539,6 +540,28 @@ void buildAxisSampleSchedule(
     }
 }
 
+struct Grid2DTileSlot {
+    bool valid = false;
+    keel::u64 last_used_tick = 0u;
+    keel::usize max_dim = 0u;
+    bool is_3d = false;
+    WireColorMode face_mode = WireColorMode::Fixed;
+    bool x_log = false;
+    bool y_log = false;
+    keel::usize r_start = 0u;
+    keel::usize r_end = 0u;
+    keel::usize c_start = 0u;
+    keel::usize c_end = 0u;
+    bool decimated = false;
+    keel::u32 grid_rows = 0u;
+    keel::u32 grid_cols = 0u;
+    keel::u8 cdata_cols = 0u;
+    keel::Array<keel::f64> x{};
+    keel::Array<keel::f64> y{};
+    keel::Array<keel::f64> z{};
+    keel::Array<keel::f64> cdata{};
+};
+
 struct Grid2DCacheEntry {
     const gfx::GraphicsScene* scene = nullptr;
     gfx::NodeId node_id = gfx::kInvalidNodeId;
@@ -557,25 +580,8 @@ struct Grid2DCacheEntry {
     keel::f64 c_max = 1.0;
     keel::f64 c_mean = 0.0;
 
-    // Level 2: Last downsampled tile result
-    bool tile_valid = false;
-    keel::usize tile_max_dim = 0u;
-    bool tile_is_3d = false;
-    WireColorMode tile_face_mode = WireColorMode::Fixed;
-    bool tile_x_log = false;
-    bool tile_y_log = false;
-    keel::usize tile_r_start = 0u;
-    keel::usize tile_r_end = 0u;
-    keel::usize tile_c_start = 0u;
-    keel::usize tile_c_end = 0u;
-    bool tile_decimated = false;
-    keel::u32 tile_grid_rows = 0u;
-    keel::u32 tile_grid_cols = 0u;
-    keel::u8 tile_cdata_cols = 0u;
-    keel::Array<keel::f64> tile_x{};
-    keel::Array<keel::f64> tile_y{};
-    keel::Array<keel::f64> tile_z{};
-    keel::Array<keel::f64> tile_cdata{};
+    // Level 2: 2-way LRU cache of downsampled tile results (avoids modal vs overview ping-pong)
+    keel::StaticArray<Grid2DTileSlot, 2> tiles{};
 };
 
 constexpr keel::usize kMaxGridCacheEntries = 8u;
@@ -686,7 +692,9 @@ void extractGrid2DDownsampled(
         if (ce->last_scene_gen > cur_gen || ce->node_version != cur_ver ||
             ce->src_r != src_r || ce->src_c != src_c) {
             ce->stats_valid = false;
-            ce->tile_valid = false;
+            for (keel::usize t = 0u; t < ce->tiles.size(); ++t) {
+                ce->tiles[t].valid = false;
+            }
             ce->node_version = cur_ver;
             ce->src_r = src_r;
             ce->src_c = src_c;
@@ -753,25 +761,31 @@ void extractGrid2DDownsampled(
         computeQuantizedAxisWindow(yv_dbl, src_r, y_dir, y_log, y_lo, y_hi, r_start, r_end);
     }
 
-    if (ce != nullptr && ce->tile_valid &&
-        ce->tile_max_dim == max_dim &&
-        ce->tile_is_3d == dst.is_3d &&
-        ce->tile_face_mode == dst.face_mode &&
-        ce->tile_x_log == x_log &&
-        ce->tile_y_log == y_log &&
-        ce->tile_r_start == r_start &&
-        ce->tile_r_end == r_end &&
-        ce->tile_c_start == c_start &&
-        ce->tile_c_end == c_end) {
-        dst.decimated = ce->tile_decimated;
-        dst.grid_rows = ce->tile_grid_rows;
-        dst.grid_cols = ce->tile_grid_cols;
-        dst.cdata_cols = ce->tile_cdata_cols;
-        copyF64Array(dst.x, ce->tile_x);
-        copyF64Array(dst.y, ce->tile_y);
-        copyF64Array(dst.z, ce->tile_z);
-        copyF64Array(dst.cdata, ce->tile_cdata);
-        return;
+    if (ce != nullptr) {
+        for (keel::usize t = 0u; t < ce->tiles.size(); ++t) {
+            Grid2DTileSlot& slot = ce->tiles[t];
+            if (slot.valid &&
+                slot.max_dim == max_dim &&
+                slot.is_3d == dst.is_3d &&
+                slot.face_mode == dst.face_mode &&
+                slot.x_log == x_log &&
+                slot.y_log == y_log &&
+                slot.r_start == r_start &&
+                slot.r_end == r_end &&
+                slot.c_start == c_start &&
+                slot.c_end == c_end) {
+                slot.last_used_tick = ++grid2DCacheTick();
+                dst.decimated = slot.decimated;
+                dst.grid_rows = slot.grid_rows;
+                dst.grid_cols = slot.grid_cols;
+                dst.cdata_cols = slot.cdata_cols;
+                copyF64Array(dst.x, slot.x);
+                copyF64Array(dst.y, slot.y);
+                copyF64Array(dst.z, slot.z);
+                copyF64Array(dst.cdata, slot.cdata);
+                return;
+            }
+        }
     }
 
     if (zv_dbl.empty()) {
@@ -862,28 +876,32 @@ void extractGrid2DDownsampled(
 
     const bool do_pool = (actual_r < vis_r || actual_c < vis_c);
     const bool flat_2d = !dst.is_3d && (dst.face_mode != WireColorMode::Interp);
+    const bool check_flat_zero_z = (dst.kind == WireChartKind::Surface && !dst.is_3d && has_c_mat);
+    bool all_z_zero = check_flat_zero_z;
 
-    for (keel::usize r = 0u; r < actual_r; ++r) {
-        const keel::usize sr = idxR[r];
-        const bool is_last_r = (r + 1u == actual_r);
-        const bool inner_r = (r > 0u && !is_last_r);
-        const keel::usize pr0 = flat_2d ? sr : midB0R[r];
-        const keel::usize pr1 = flat_2d ? (is_last_r ? (sr + 1u) : keel::max(sr + 1u, idxR[r + 1u])) : midB1R[r];
-        for (keel::usize c = 0u; c < actual_c; ++c) {
-            const keel::usize sc = idxC[c];
-            const bool is_last_c = (c + 1u == actual_c);
-            const bool inner_c = (c > 0u && !is_last_c);
-            const keel::usize geom_idx = sr + sc * src_r;
+    for (keel::usize c = 0u; c < actual_c; ++c) {
+        const keel::usize sc = idxC[c];
+        const bool is_last_c = (c + 1u == actual_c);
+        const bool inner_c = (c > 0u && !is_last_c);
+        const keel::usize pc0 = flat_2d ? sc : midB0C[c];
+        const keel::usize pc1 = flat_2d ? (is_last_c ? (sc + 1u) : keel::max(sc + 1u, idxC[c + 1u])) : midB1C[c];
+        const keel::usize sc_col_off = sc * src_r;
+        for (keel::usize r = 0u; r < actual_r; ++r) {
+            const keel::usize sr = idxR[r];
+            const bool is_last_r = (r + 1u == actual_r);
+            const bool inner_r = (r > 0u && !is_last_r);
+            const keel::usize geom_idx = sr + sc_col_off;
             keel::usize pool_idx = geom_idx;
 
             if (do_pool && (flat_2d ? (!is_last_r && !is_last_c) : (inner_r && inner_c))) {
-                const keel::usize pc0 = flat_2d ? sc : midB0C[c];
-                const keel::usize pc1 = flat_2d ? keel::max(sc + 1u, idxC[c + 1u]) : midB1C[c];
+                const keel::usize pr0 = flat_2d ? sr : midB0R[r];
+                const keel::usize pr1 = flat_2d ? keel::max(sr + 1u, idxR[r + 1u]) : midB1R[r];
                 if (pr1 > pr0 + 1u || pc1 > pc0 + 1u) {
                     keel::f64 best_dev = -1.0;
-                    for (keel::usize br = pr0; br < pr1; ++br) {
-                        for (keel::usize bc = pc0; bc < pc1; ++bc) {
-                            const keel::usize sidx = br + bc * src_r;
+                    for (keel::usize bc = pc0; bc < pc1; ++bc) {
+                        const keel::usize col_off = bc * src_r;
+                        for (keel::usize br = pr0; br < pr1; ++br) {
+                            const keel::usize sidx = col_off + br;
                             const keel::f64 sv = full_c[sidx];
                             if (keel::is_finite(sv)) {
                                 const keel::f64 dev = keel::abs(sv - c_mean);
@@ -899,7 +917,11 @@ void extractGrid2DDownsampled(
 
             const keel::usize dst_idx = r * actual_c + c;
             if (has_c_mat) {
-                dst.z[dst_idx] = zv_dbl[geom_idx];
+                const keel::f64 zv_val = zv_dbl[geom_idx];
+                dst.z[dst_idx] = zv_val;
+                if (all_z_zero && !(zv_val == 0.0)) {
+                    all_z_zero = false;
+                }
                 dst.cdata[dst_idx] = cv_dbl[pool_idx];
             } else {
                 dst.z[dst_idx] = zv_dbl[pool_idx];
@@ -907,25 +929,38 @@ void extractGrid2DDownsampled(
         }
     }
 
+    if (all_z_zero && dst.cdata.size() == actual_r * actual_c) {
+        dst.z.clear();
+    }
+
     if (ce != nullptr) {
-        ce->tile_valid = true;
-        ce->tile_max_dim = max_dim;
-        ce->tile_is_3d = dst.is_3d;
-        ce->tile_face_mode = dst.face_mode;
-        ce->tile_x_log = x_log;
-        ce->tile_y_log = y_log;
-        ce->tile_r_start = r_start;
-        ce->tile_r_end = r_end;
-        ce->tile_c_start = c_start;
-        ce->tile_c_end = c_end;
-        ce->tile_decimated = dst.decimated;
-        ce->tile_grid_rows = dst.grid_rows;
-        ce->tile_grid_cols = dst.grid_cols;
-        ce->tile_cdata_cols = dst.cdata_cols;
-        copyF64Array(ce->tile_x, dst.x);
-        copyF64Array(ce->tile_y, dst.y);
-        copyF64Array(ce->tile_z, dst.z);
-        copyF64Array(ce->tile_cdata, dst.cdata);
+        keel::usize victim = 0u;
+        if (ce->tiles[0].valid && !ce->tiles[1].valid) {
+            victim = 1u;
+        } else if (ce->tiles[0].valid && ce->tiles[1].valid &&
+                   ce->tiles[1].last_used_tick < ce->tiles[0].last_used_tick) {
+            victim = 1u;
+        }
+        Grid2DTileSlot& slot = ce->tiles[victim];
+        slot.valid = true;
+        slot.last_used_tick = ++grid2DCacheTick();
+        slot.max_dim = max_dim;
+        slot.is_3d = dst.is_3d;
+        slot.face_mode = dst.face_mode;
+        slot.x_log = x_log;
+        slot.y_log = y_log;
+        slot.r_start = r_start;
+        slot.r_end = r_end;
+        slot.c_start = c_start;
+        slot.c_end = c_end;
+        slot.decimated = dst.decimated;
+        slot.grid_rows = dst.grid_rows;
+        slot.grid_cols = dst.grid_cols;
+        slot.cdata_cols = dst.cdata_cols;
+        copyF64Array(slot.x, dst.x);
+        copyF64Array(slot.y, dst.y);
+        copyF64Array(slot.z, dst.z);
+        copyF64Array(slot.cdata, dst.cdata);
     }
 }
 
