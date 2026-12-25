@@ -1,4 +1,5 @@
 #include "session/session_state.hpp"
+#include "session/nk_ui_worker_host.hpp"
 
 #include "figure/figure_internal.hpp"
 #include "figure/figure_service.hpp"
@@ -197,6 +198,9 @@ void IdeSession::Impl::handleDebugStart(const keel::ipc::Frame& req, keel::ipc::
     engine_.clearCancel();
     ExecStatus st = ExecStatus::Completed;
     {
+        worker_detail::ScopedNkUiChannel ui_ch_guard(
+            nkUiHost_.get(), activeEvalChannel_, channel, activeHub_ != nullptr
+        );
         worker_detail::ScopedDebugLiveContext dbg_live(
             activeEvalChannel_, debugSession_, channel, 0u, /*enable_live_stdout=*/true
         );
@@ -277,6 +281,9 @@ void IdeSession::Impl::handleDebugStep(const keel::ipc::Frame& req, keel::ipc::I
     engine_.clearCancel();
     ExecStatus st = ExecStatus::Completed;
     {
+        worker_detail::ScopedNkUiChannel ui_ch_guard(
+            nkUiHost_.get(), activeEvalChannel_, channel, activeHub_ != nullptr
+        );
         worker_detail::ScopedDebugLiveContext dbg_live(
             activeEvalChannel_, debugSession_, channel, 0u, /*enable_live_stdout=*/true
         );

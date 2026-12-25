@@ -1,4 +1,5 @@
 #include "session/session_state.hpp"
+#include "session/nk_ui_worker_host.hpp"
 
 #include "figure/figure_internal.hpp"
 #include "figure/figure_service.hpp"
@@ -148,10 +149,22 @@ void IdeSession::Impl::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcCha
     struct ScopedEvalChannel {
         keel::ipc::IpcChannel*& slot;
         keel::ipc::IpcChannel* prev;
-        ScopedEvalChannel(keel::ipc::IpcChannel*& s, keel::ipc::IpcChannel& ch) noexcept
-            : slot(s), prev(s) { slot = &ch; }
-        ~ScopedEvalChannel() noexcept { slot = prev; }
-    } eval_ch_guard(activeEvalChannel_, channel);
+        NkUiWorkerHost* uiHost;
+        ScopedEvalChannel(keel::ipc::IpcChannel*& s, keel::ipc::IpcChannel& ch,
+                          NkUiWorkerHost* host, bool hubMode) noexcept
+            : slot(s), prev(s), uiHost(host) {
+            slot = &ch;
+            if (uiHost != nullptr) {
+                uiHost->setActiveChannel(&ch, hubMode);
+            }
+        }
+        ~ScopedEvalChannel() noexcept {
+            if (uiHost != nullptr) {
+                uiHost->setActiveChannel(prev, false);
+            }
+            slot = prev;
+        }
+    } eval_ch_guard(activeEvalChannel_, channel, nkUiHost_.get(), activeHub_ != nullptr);
 
     const EvalRequest& ereq = dec.value();
 

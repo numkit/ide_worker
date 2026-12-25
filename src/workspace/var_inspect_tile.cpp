@@ -5,11 +5,14 @@
 
 #include <keel/algo.h>
 #include <keel/format.h>
+#include <keel/fs.h>
 #include <keel/math.h>
 #include <keel/memory.h>
 #include <keel/array.h>
 #include <numkit/engine/m_lexer.hpp>
 #include <numkit/engine/m_parser.hpp>
+#include <numkit/engine/nk_resolver.hpp>
+#include <numkit/engine/nk_runtime.hpp>
 #include <numkit/value/error.hpp>
 #include <numkit/value/sparse_ops.hpp>
 #include <numkit/value/table_payload.hpp>
@@ -543,19 +546,49 @@ void handleComplete(
     }
 }
 
-void handleCheckSyntax(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel) {
+void handleCheckSyntax(Engine& engine, const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel) {
     auto dec = decode_check_syntax_req(req.bytes());
     if (dec.is_err()) {
         sendError(req.request_id, keel::as<keel::i32>(dec.error().code), "Malformed CheckSyntaxReq", channel);
         return;
     }
 
+    const CheckSyntaxRequest& creq = dec.value();
     CheckSyntaxResponse resp;
     try {
-        Lexer lx(dec.value().code.as_ref());
-        auto tokens = lx.tokenize();
-        Parser ps(keel::move(tokens));
-        keel::discard(ps.parse());
+        if (isNkFilePath(creq.script_file.as_ref())) {
+            NkResolveOptions ro;
+            ro.isEntryScript = true;
+            ro.fs = &engine.fsContext();
+            const keel::StringRef sf = creq.script_file.as_ref();
+            if (keel::path_is_absolute(sf)
+                || sf.find('/') != keel::kInvalidIndex
+                || sf.find('\\') != keel::kInvalidIndex
+                || engine.cwd().empty()) {
+                ro.entryVirtualPath = keel::String::from(sf);
+            } else {
+                ro.entryVirtualPath = keel::path_join(engine.cwd().as_ref(), sf);
+            }
+            NkResolvedProgram resolved = resolveNkSource(creq.code.as_ref(), ro, engine.allocator());
+            for (keel::usize i = 0u; i < resolved.diagnostics.size(); ++i) {
+                const NkDiagnostic& nd = resolved.diagnostics[i];
+                WireDiagnostic d;
+                d.line = (nd.line > 0u) ? nd.line : 1u;
+                d.col = (nd.col > 0u) ? (nd.col - 1u) : 0u;
+                d.end_col = d.col + ((nd.length > 0u) ? nd.length : 1u);
+                d.severity = (nd.severity == NkDiagSeverity::Warning)
+                    ? WireDiagSeverity::Warning
+                    : WireDiagSeverity::Error;
+                d.code = nd.code.clone();
+                d.message = nd.message.clone();
+                resp.diagnostics.push_back(keel::move(d));
+            }
+        } else {
+            Lexer lx(creq.code.as_ref());
+            auto tokens = lx.tokenize();
+            Parser ps(keel::move(tokens));
+            keel::discard(ps.parse());
+        }
     } catch (const Error& e) {
         WireDiagnostic d;
         d.line = (e.line() > 0) ? keel::as<keel::u32>(e.line()) : 1u;

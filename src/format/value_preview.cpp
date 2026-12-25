@@ -17,7 +17,8 @@ namespace numkit::ide {
 
 WireDType toWireDType(ValueType t) noexcept {
     switch (t) {
-    case ValueType::EMPTY:          return WireDType::Empty;
+    case ValueType::EMPTY:
+    case ValueType::NONE:           return WireDType::Empty;
     case ValueType::DOUBLE:         return WireDType::Float64;
     case ValueType::SINGLE:         return WireDType::Float32;
     case ValueType::COMPLEX:
@@ -43,6 +44,9 @@ WireDType toWireDType(ValueType t) noexcept {
 }
 
 VarKind classifyVarKind(const Value& val) noexcept {
+    if (val.isNone()) {
+        return VarKind::Scalar;
+    }
     switch (val.type()) {
     case ValueType::STRING:
     case ValueType::CHAR:
@@ -155,10 +159,22 @@ keel::String formatObjectElemDisplay(const Value& val, keel::usize idx) {
 }
 
 keel::String formatValueClassName(const Value& val) {
+    if (val.isNone()) {
+        return keel::String::from("none");
+    }
     if (const TablePayload* tp = tablePayloadConst(val)) {
         return keel::String::from(tp->isTimetable ? "timetable" : "table");
     }
     if (val.isObject()) {
+        if (objects::count(val) > 0u) {
+            const ObjectState* st = objects::stateAt(val, 0u);
+            if (st != nullptr && !st->deleted && st->native != nullptr) {
+                const keel::StringRef concrete = st->native->concreteClassName();
+                if (!concrete.empty()) {
+                    return keel::String::from(concrete);
+                }
+            }
+        }
         keel::String cls = objects::className(val);
         if (cls.empty()) {
             return keel::String::from("object");
@@ -179,6 +195,9 @@ keel::String formatValueClassName(const Value& val) {
 }
 
 keel::String buildValuePreview(const Value& val) {
+    if (val.isNone()) {
+        return keel::String::from("none");
+    }
     const ValueType vt = val.type();
     if (vt == ValueType::EMPTY || (val.isEmpty() && !val.isStruct() && !val.isCell() && !val.isText())) {
         return keel::String::from("[]");

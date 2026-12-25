@@ -1,4 +1,5 @@
 #include "session/session_state.hpp"
+#include "session/nk_ui_worker_host.hpp"
 
 #include "figure/figure_service.hpp"
 #include "format/value_format.hpp"
@@ -12,6 +13,7 @@
 #include <keel/process.h>
 #include <keel/sysinfo.h>
 #include <keel/time.h>
+#include <numkit/engine/nk_ui_host.hpp>
 #include <numkit/graphics/library.hpp>
 
 namespace numkit::ide {
@@ -22,6 +24,8 @@ IdeSession::Impl::Impl()
     , availCores_(keel::max<keel::u32>(1u, keel::sys_available_cpu_count()))
 {
     GraphicsLibrary::install(engine_);
+    nkUiHost_ = keel::make_unique<NkUiWorkerHost>();
+    numkit::setNkUiHost(engine_, nkUiHost_.get());
     lastSceneGen_ = currentSceneGeneration(engine_);
     refreshResolverSnapshot();
     engine_.setDrawnowHook([this](sys::DrawnowMode mode, bool allow_cb) {
@@ -42,6 +46,10 @@ IdeSession::Impl::Impl()
 }
 
 IdeSession::Impl::~Impl() {
+    if (nkUiHost_) {
+        nkUiHost_->requestCancel();
+    }
+    numkit::setNkUiHost(engine_, nullptr);
     stopDebugIfActive();
 }
 
@@ -223,14 +231,27 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
     case IdeMsgType::CancelReq: {
         if (evalRunning_.load(keel::MemoryOrder::Acquire)) {
             engine_.requestCancel();
+            if (nkUiHost_) {
+                nkUiHost_->requestCancel();
+            }
         }
         keel::discard(channel.send(keel::to_underlying(IdeMsgType::PongResp), req.request_id));
         return true;
     }
     case IdeMsgType::ShutdownReq: {
         engine_.requestCancel();
+        if (nkUiHost_) {
+            nkUiHost_->requestCancel();
+        }
         keel::discard(channel.send(keel::to_underlying(IdeMsgType::PongResp), req.request_id));
         return false;
+    }
+    case IdeMsgType::NkUiEventReq: {
+        auto dec = decode_nk_ui_event_req(req.bytes());
+        if (dec.is_ok() && nkUiHost_) {
+            nkUiHost_->enqueueEvent(keel::move(dec.value()));
+        }
+        return true;
     }
     case IdeMsgType::EvalReq: {
         handleEval(req, channel, false);
@@ -425,7 +446,7 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
         return true;
     }
     case IdeMsgType::CheckSyntaxReq: {
-        handleCheckSyntax(req, channel);
+        handleCheckSyntax(engine_, req, channel);
         return true;
     }
     case IdeMsgType::ResolveDefinitionReq: {

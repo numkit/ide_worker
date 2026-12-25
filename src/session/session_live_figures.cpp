@@ -60,6 +60,7 @@ namespace {
     case IdeMsgType::FigureInteractReq:
     case IdeMsgType::FigureExportReq:
     case IdeMsgType::OpenClientEndpointReq:
+    case IdeMsgType::NkUiEventReq:
         return true;
     default:
         return false;

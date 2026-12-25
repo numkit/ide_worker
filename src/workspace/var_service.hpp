@@ -100,6 +100,6 @@ void handleComplete(
     keel::ipc::IpcChannel& channel
 );
 
-void handleCheckSyntax(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel);
+void handleCheckSyntax(Engine& engine, const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel);
 
 } // namespace numkit::ide

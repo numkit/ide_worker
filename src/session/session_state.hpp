@@ -15,6 +15,8 @@
 
 namespace numkit::ide {
 
+class NkUiWorkerHost;
+
 namespace worker_detail {
 
 [[nodiscard]] inline DebugAction toEngineDebugAction(WireDebugAction a) noexcept {
@@ -225,6 +227,7 @@ struct IdeSession::Impl {
     SymbolResolverSnapshot resolverSnap_{};
     bool vfsSyncEnabled_ = false;
     VfsSyncTracker vfsTracker_{};
+    keel::UniquePtr<NkUiWorkerHost> nkUiHost_{};
 
     Impl();
     ~Impl();

@@ -35,10 +35,10 @@ if(NOT TARGET numkit_graphics)
     endif()
 endif()
 
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../ide/include/numkit/ide/ide_protocol.hpp")
-    set(_NUMKIT_IDE_PROTOCOL_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/../../../ide/include")
-elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../ide/include/numkit/ide/ide_protocol.hpp")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../ide/include/numkit/ide/ide_protocol.hpp")
     set(_NUMKIT_IDE_PROTOCOL_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/../ide/include")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../ide/include/numkit/ide/ide_protocol.hpp")
+    set(_NUMKIT_IDE_PROTOCOL_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/../../../ide/include")
 else()
     FetchContent_Declare(
         numkit_ide_headers
@@ -98,6 +98,7 @@ endif()
 
 add_library(numkit_ide_worker STATIC
     src/session/ide_session.cpp
+    src/session/nk_ui_worker_host.cpp
     src/session/session_debug.cpp
     src/session/session_eval_debug.cpp
     src/session/session_hub_runner.cpp
@@ -167,6 +168,7 @@ if(NUMKIT_IDE_WORKER_BUILD_TESTS AND NUMKIT_BUILD_TESTS)
     add_executable(numkit_ide_worker_test
         tests/cpp_api_test.cpp
         tests/ide_session_test.cpp
+        tests/nk_ui_ipc_test.cpp
     )
     target_link_libraries(numkit_ide_worker_test PRIVATE numkit_ide_worker numkit_graphics numkit GTest::gtest_main)
     if(MSVC)

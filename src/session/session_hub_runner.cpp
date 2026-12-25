@@ -1,4 +1,5 @@
 #include "session/session_state.hpp"
+#include "session/nk_ui_worker_host.hpp"
 
 #include "figure/figure_service.hpp"
 #include "format/value_format.hpp"
@@ -94,6 +95,13 @@ void IdeSession::Impl::handleOpenClientEndpoint(const keel::ipc::Frame& req, kee
                             }
                             continue;
                         }
+                        if (mt == IdeMsgType::NkUiEventReq) {
+                            auto ev = decode_nk_ui_event_req(frame.bytes());
+                            if (ev.is_ok() && nkUiHost_) {
+                                nkUiHost_->enqueueEvent(keel::move(ev.value()));
+                            }
+                            continue;
+                        }
                         keel::LockGuard<keel::Mutex> lock(hub->queue_mutex);
                         if (hub->stopping) {
                             break;
@@ -149,6 +157,9 @@ keel::i32 IdeSession::Impl::runBlocking(keel::ipc::IpcChannel& channel) {
             auto rx = channel.recv();
             if (rx.is_err()) {
                 engine_.requestCancel();
+                if (nkUiHost_) {
+                    nkUiHost_->requestCancel();
+                }
                 keel::LockGuard<keel::Mutex> lock(hub.queue_mutex);
                 hub.stopping = true;
                 hub.queue_cv.notify_all();
@@ -164,6 +175,9 @@ keel::i32 IdeSession::Impl::runBlocking(keel::ipc::IpcChannel& channel) {
                 keel::LockGuard<keel::Mutex> lock(hub.queue_mutex);
                 if (evalRunning_.load(keel::MemoryOrder::Acquire)) {
                     engine_.requestCancel();
+                    if (nkUiHost_) {
+                        nkUiHost_->requestCancel();
+                    }
                 }
                 for (keel::usize i = 0u; i < hub.queue.size(); ++i) {
                     if (hub.queue[i].peer != nullptr) {
@@ -181,6 +195,9 @@ keel::i32 IdeSession::Impl::runBlocking(keel::ipc::IpcChannel& channel) {
             }
             if (mt == IdeMsgType::ShutdownReq) {
                 engine_.requestCancel();
+                if (nkUiHost_) {
+                    nkUiHost_->requestCancel();
+                }
                 keel::discard(channel.send(keel::to_underlying(IdeMsgType::PongResp), frame.request_id));
                 keel::LockGuard<keel::Mutex> lock(hub.queue_mutex);
                 hub.stopping = true;
@@ -203,6 +220,13 @@ keel::i32 IdeSession::Impl::runBlocking(keel::ipc::IpcChannel& channel) {
                 const auto ack = decode_figure_frame_ack_req(frame.bytes());
                 if (ack.is_ok()) {
                     hub.primary_figure_acked_seq.store(ack.value(), keel::MemoryOrder::Release);
+                }
+                continue;
+            }
+            if (mt == IdeMsgType::NkUiEventReq) {
+                auto ev = decode_nk_ui_event_req(frame.bytes());
+                if (ev.is_ok() && nkUiHost_) {
+                    nkUiHost_->enqueueEvent(keel::move(ev.value()));
                 }
                 continue;
             }
