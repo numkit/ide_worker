@@ -7,7 +7,7 @@
 #include <keel/ipc.h>
 #include <keel/string.h>
 #include <keel/sync.h>
-#include <numkit/engine/nk_ui_host.hpp>
+#include <numkit/nk_lang/nk_ui_host.hpp>
 #include <numkit/ide/ide_protocol.hpp>
 
 namespace numkit::ide {

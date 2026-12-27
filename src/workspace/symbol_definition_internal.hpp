@@ -6,8 +6,8 @@
 #include <keel/core.h>
 #include <keel/ref.h>
 #include <keel/string.h>
-#include <numkit/engine/m_ast.hpp>
-#include <numkit/engine/m_lexer.hpp>
+#include <numkit/m_lang/m_ast.hpp>
+#include <numkit/m_lang/m_lexer.hpp>
 
 namespace numkit::ide::symdef_detail {
 

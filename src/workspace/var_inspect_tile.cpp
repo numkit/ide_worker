@@ -9,10 +9,10 @@
 #include <keel/math.h>
 #include <keel/memory.h>
 #include <keel/array.h>
-#include <numkit/engine/m_lexer.hpp>
-#include <numkit/engine/m_parser.hpp>
-#include <numkit/engine/nk_resolver.hpp>
-#include <numkit/engine/nk_runtime.hpp>
+#include <numkit/m_lang/m_lexer.hpp>
+#include <numkit/m_lang/m_parser.hpp>
+#include <numkit/nk_lang/nk_resolver.hpp>
+#include <numkit/nk_lang/nk_runtime.hpp>
 #include <numkit/value/error.hpp>
 #include <numkit/value/sparse_ops.hpp>
 #include <numkit/value/table_payload.hpp>

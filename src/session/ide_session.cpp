@@ -13,7 +13,7 @@
 #include <keel/process.h>
 #include <keel/sysinfo.h>
 #include <keel/time.h>
-#include <numkit/engine/nk_ui_host.hpp>
+#include <numkit/nk_lang/nk_ui_host.hpp>
 #include <numkit/graphics/library.hpp>
 
 namespace numkit::ide {
