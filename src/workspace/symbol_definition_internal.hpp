@@ -6,10 +6,19 @@
 #include <keel/core.h>
 #include <keel/ref.h>
 #include <keel/string.h>
-#include <numkit/m_lang/m_ast.hpp>
-#include <numkit/m_lang/m_lexer.hpp>
+#include <numkit/m_lang/ast.hpp>
+#include <numkit/m_lang/lexer.hpp>
+#include <numkit/m_lang/parser.hpp>
 
 namespace numkit::ide::symdef_detail {
+
+using m_lang::ASTNode;
+using m_lang::ASTNodePtr;
+using m_lang::Lexer;
+using m_lang::NodeType;
+using m_lang::Parser;
+using m_lang::Token;
+using m_lang::TokenType;
 
 struct FileCandidate {
     keel::String path{};

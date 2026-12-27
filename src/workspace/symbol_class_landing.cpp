@@ -8,12 +8,12 @@
 #include <keel/fs.h>
 #include <keel/sync.h>
 #include <keel/time.h>
-#include <numkit/m_lang/m_parser.hpp>
+#include <numkit/m_lang/parser.hpp>
 
 namespace numkit::ide::symdef_detail {
 
 [[nodiscard]] bool nodeContainsLine(
-    const ASTNode* node,
+    const m_lang::ASTNode* node,
     keel::i32 line,
     keel::i32 clamped_end_line
 ) noexcept {
@@ -33,7 +33,7 @@ namespace numkit::ide::symdef_detail {
 }
 
 void collectEnclosingScopes(
-    const ASTNode* root_block,
+    const m_lang::ASTNode* root_block,
     keel::i32 target_line,
     keel::i32 total_lines,
     ScopeChain& out
@@ -42,11 +42,11 @@ void collectEnclosingScopes(
         return;
     }
 
-    auto computeClampedSiblingEnd = [&](keel::ArrayRef<ASTNodePtr> list, keel::usize idx, keel::i32 fallback_end) noexcept -> keel::i32 {
-        const ASTNode* cur = list[idx].get();
+    auto computeClampedSiblingEnd = [&](keel::ArrayRef<m_lang::ASTNodePtr> list, keel::usize idx, keel::i32 fallback_end) noexcept -> keel::i32 {
+        const m_lang::ASTNode* cur = list[idx].get();
         keel::i32 end_l = (cur->endLine > 0) ? cur->endLine : fallback_end;
         for (keel::usize j = idx + 1u; j < list.size(); ++j) {
-            const ASTNode* nxt = list[j].get();
+            const m_lang::ASTNode* nxt = list[j].get();
             if (nxt != nullptr && (nxt->type == NodeType::FUNCTION_DEF || nxt->type == NodeType::CLASSDEF_DEF) &&
                 nxt->line > cur->line) {
                 const keel::i32 before_next = nxt->line - 1;
@@ -59,12 +59,12 @@ void collectEnclosingScopes(
         return end_l;
     };
 
-    auto scanBlockForFn = [&](auto& self, const ASTNode* blk, keel::i32 blk_end) -> void {
+    auto scanBlockForFn = [&](auto& self, const m_lang::ASTNode* blk, keel::i32 blk_end) -> void {
         if (blk == nullptr || blk->type != NodeType::BLOCK) {
             return;
         }
         for (keel::usize i = 0u; i < blk->children.size(); ++i) {
-            const ASTNode* st = blk->children[i].get();
+            const m_lang::ASTNode* st = blk->children[i].get();
             if (st == nullptr) {
                 continue;
             }
@@ -82,7 +82,7 @@ void collectEnclosingScopes(
                 if (nodeContainsLine(st, target_line, cls_end)) {
                     out.enclosingClass = st;
                     for (keel::usize c = 0u; c < st->children.size(); ++c) {
-                        const ASTNode* m = st->children[c].get();
+                        const m_lang::ASTNode* m = st->children[c].get();
                         if (m != nullptr && m->type == NodeType::FUNCTION_DEF) {
                             const keel::i32 m_end = (m->endLine > 0) ? m->endLine : cls_end;
                             if (nodeContainsLine(m, target_line, m_end)) {
@@ -103,8 +103,8 @@ void collectEnclosingScopes(
     scanBlockForFn(scanBlockForFn, root_block, total_lines);
 
     // Also locate innermost ANON_FUNC on/covering target_line if present inside the active block/expr.
-    const ASTNode* search_root = !out.functions.empty() ? out.functions.back() : root_block;
-    auto findAnon = [&](auto& self, const ASTNode* node) -> void {
+    const m_lang::ASTNode* search_root = !out.functions.empty() ? out.functions.back() : root_block;
+    auto findAnon = [&](auto& self, const m_lang::ASTNode* node) -> void {
         if (node == nullptr) {
             return;
         }
@@ -127,15 +127,15 @@ void collectEnclosingScopes(
 }
 
 [[nodiscard]] LineCol findMemberInClassNode(
-    const ASTNode* cls,
-    keel::ArrayRef<Token> tokens,
+    const m_lang::ASTNode* cls,
+    keel::ArrayRef<m_lang::Token> tokens,
     keel::StringRef member
 ) noexcept {
     if (cls == nullptr || cls->type != NodeType::CLASSDEF_DEF || member.empty()) {
         return {};
     }
     for (keel::usize i = 0u; i < cls->children.size(); ++i) {
-        const ASTNode* ch = cls->children[i].get();
+        const m_lang::ASTNode* ch = cls->children[i].get();
         if (ch == nullptr) {
             continue;
         }
@@ -154,12 +154,12 @@ void collectEnclosingScopes(
     return {};
 }
 
-[[nodiscard]] const ASTNode* findClassNodeInAst(const ASTNode* ast, keel::StringRef class_name) noexcept {
+[[nodiscard]] const m_lang::ASTNode* findClassNodeInAst(const m_lang::ASTNode* ast, keel::StringRef class_name) noexcept {
     if (ast == nullptr) {
         return nullptr;
     }
     for (keel::usize i = 0u; i < ast->children.size(); ++i) {
-        const ASTNode* ch = ast->children[i].get();
+        const m_lang::ASTNode* ch = ast->children[i].get();
         if (ch != nullptr && ch->type == NodeType::CLASSDEF_DEF) {
             if (class_name.empty() || ch->strValue.as_ref() == class_name) {
                 return ch;
@@ -173,11 +173,11 @@ void collectEnclosingScopes(
     keel::StringRef content,
     keel::StringRef member_name
 ) {
-    const keel::Array<Token> tokens = tokenizeSafe(content);
-    const ASTNodePtr ast = parseTokensSafe(tokens.as_ref(), /*allow_prefix_recovery=*/true);
+    const keel::Array<m_lang::Token> tokens = tokenizeSafe(content);
+    const m_lang::ASTNodePtr ast = parseTokensSafe(tokens.as_ref(), /*allow_prefix_recovery=*/true);
 
     if (!member_name.empty() && ast) {
-        if (const ASTNode* cls = findClassNodeInAst(ast.get())) {
+        if (const m_lang::ASTNode* cls = findClassNodeInAst(ast.get())) {
             if (const LineCol hit = findMemberInClassNode(cls, tokens.as_ref(), member_name); hit.valid()) {
                 return hit;
             }
@@ -186,7 +186,7 @@ void collectEnclosingScopes(
 
     if (ast) {
         for (keel::usize i = 0u; i < ast->children.size(); ++i) {
-            const ASTNode* ch = ast->children[i].get();
+            const m_lang::ASTNode* ch = ast->children[i].get();
             if (ch == nullptr) {
                 continue;
             }
@@ -204,11 +204,11 @@ void collectEnclosingScopes(
             // Top-level executable statement in a script file: jump past header comments!
             if (ch->line > 0) {
                 for (keel::usize ti = 0u; ti < tokens.size(); ++ti) {
-                    const Token& tk = tokens[ti];
-                    if (tk.type == TokenType::END_OF_INPUT) {
+                    const m_lang::Token& tk = tokens[ti];
+                    if (tk.type == m_lang::TokenType::END_OF_INPUT) {
                         break;
                     }
-                    if (tk.type != TokenType::COMMENT && tk.type != TokenType::NEWLINE && tk.type != TokenType::ELLIPSIS) {
+                    if (tk.type != m_lang::TokenType::COMMENT && tk.type != m_lang::TokenType::NEWLINE && tk.type != m_lang::TokenType::ELLIPSIS) {
                         return LineCol{keel::as<keel::u32>(keel::max(1, tk.line)), keel::as<keel::u32>(keel::max(1, tk.col))};
                     }
                 }
@@ -217,33 +217,33 @@ void collectEnclosingScopes(
         }
     }
 
-    // Token-level fallback for primary function/classdef or first executable token.
+    // m_lang::Token-level fallback for primary function/classdef or first executable token.
     for (keel::usize i = 0u; i < tokens.size(); ++i) {
-        const Token& tk = tokens[i];
-        if (tk.type == TokenType::END_OF_INPUT) {
+        const m_lang::Token& tk = tokens[i];
+        if (tk.type == m_lang::TokenType::END_OF_INPUT) {
             break;
         }
-        if (tk.type == TokenType::COMMENT || tk.type == TokenType::NEWLINE || tk.type == TokenType::ELLIPSIS) {
+        if (tk.type == m_lang::TokenType::COMMENT || tk.type == m_lang::TokenType::NEWLINE || tk.type == m_lang::TokenType::ELLIPSIS) {
             continue;
         }
-        if (tk.type == TokenType::KW_FUNCTION) {
-            ASTNode fake_fn(NodeType::FUNCTION_DEF);
+        if (tk.type == m_lang::TokenType::KW_FUNCTION) {
+            m_lang::ASTNode fake_fn(NodeType::FUNCTION_DEF);
             fake_fn.line = tk.line;
             fake_fn.col = tk.col;
             // Find the function name identifier after optional `lhs =`.
             keel::usize scan = i + 1u;
             keel::usize eq = keel::kInvalidIndex;
-            while (scan < tokens.size() && tokens[scan].type != TokenType::NEWLINE &&
-                   tokens[scan].type != TokenType::LPAREN && tokens[scan].type != TokenType::END_OF_INPUT) {
-                if (tokens[scan].type == TokenType::ASSIGN) {
+            while (scan < tokens.size() && tokens[scan].type != m_lang::TokenType::NEWLINE &&
+                   tokens[scan].type != m_lang::TokenType::LPAREN && tokens[scan].type != m_lang::TokenType::END_OF_INPUT) {
+                if (tokens[scan].type == m_lang::TokenType::ASSIGN) {
                     eq = scan;
                     break;
                 }
                 ++scan;
             }
             const keel::usize s = (eq != keel::kInvalidIndex) ? (eq + 1u) : (i + 1u);
-            for (keel::usize k = s; k < tokens.size() && tokens[k].type != TokenType::NEWLINE; ++k) {
-                if (tokens[k].type == TokenType::IDENTIFIER) {
+            for (keel::usize k = s; k < tokens.size() && tokens[k].type != m_lang::TokenType::NEWLINE; ++k) {
+                if (tokens[k].type == m_lang::TokenType::IDENTIFIER) {
                     return LineCol{keel::as<keel::u32>(tokens[k].line), keel::as<keel::u32>(tokens[k].col)};
                 }
             }
@@ -356,9 +356,9 @@ void collectEnclosingScopes(
         return false;
     }
 
-    const keel::Array<Token> cls_toks = tokenizeSafe(cls_file.content.as_ref());
-    const ASTNodePtr cls_ast = parseTokensSafe(cls_toks.as_ref(), /*allow_prefix_recovery=*/true);
-    const ASTNode* cls = findClassNodeInAst(cls_ast.get());
+    const keel::Array<m_lang::Token> cls_toks = tokenizeSafe(cls_file.content.as_ref());
+    const m_lang::ASTNodePtr cls_ast = parseTokensSafe(cls_toks.as_ref(), /*allow_prefix_recovery=*/true);
+    const m_lang::ASTNode* cls = findClassNodeInAst(cls_ast.get());
     if (cls == nullptr) {
         return false;
     }
@@ -386,7 +386,7 @@ void collectEnclosingScopes(
     return false;
 }
 
-[[nodiscard]] bool isMethodStatic(const ASTNode* fn) noexcept {
+[[nodiscard]] bool isMethodStatic(const m_lang::ASTNode* fn) noexcept {
     if (fn == nullptr) {
         return false;
     }
@@ -399,14 +399,14 @@ void collectEnclosingScopes(
 }
 
 [[nodiscard]] keel::String findFirstConstructorTypeInBlock(
-    const ASTNode* block,
+    const m_lang::ASTNode* block,
     keel::StringRef var_name,
     keel::i32 max_line
 ) {
     if (block == nullptr || var_name.empty()) {
         return {};
     }
-    auto visitStmt = [&](auto& self, const ASTNode* node, keel::i32 lim) -> keel::String {
+    auto visitStmt = [&](auto& self, const m_lang::ASTNode* node, keel::i32 lim) -> keel::String {
         if (node == nullptr) {
             return {};
         }
@@ -419,11 +419,11 @@ void collectEnclosingScopes(
             return {};
         case NodeType::ASSIGN:
             if (node->children.size() >= 2u) {
-                const ASTNode* lhs = node->children[0u].get();
-                const ASTNode* rhs = node->children[1u].get();
+                const m_lang::ASTNode* lhs = node->children[0u].get();
+                const m_lang::ASTNode* rhs = node->children[1u].get();
                 if (lhs != nullptr && lhs->type == NodeType::IDENTIFIER && lhs->strValue.as_ref() == var_name &&
                     rhs != nullptr && rhs->type == NodeType::CALL && !rhs->children.empty() && rhs->children[0u]) {
-                    const ASTNode* fn_node = rhs->children[0u].get();
+                    const m_lang::ASTNode* fn_node = rhs->children[0u].get();
                     if (fn_node->type == NodeType::IDENTIFIER) {
                         return fn_node->strValue.clone();
                     }
@@ -474,8 +474,8 @@ void collectEnclosingScopes(
 }
 
 [[nodiscard]] LineCol findLocalFunctionInAstOrTokens(
-    const ASTNode* ast,
-    keel::ArrayRef<Token> tokens,
+    const m_lang::ASTNode* ast,
+    keel::ArrayRef<m_lang::Token> tokens,
     keel::StringRef sym
 ) noexcept {
     if (sym.empty()) {
@@ -483,7 +483,7 @@ void collectEnclosingScopes(
     }
     if (ast != nullptr) {
         const LineCol ast_hit = [&]() noexcept -> LineCol {
-            auto visit = [&](auto& self, const ASTNode* node) noexcept -> LineCol {
+            auto visit = [&](auto& self, const m_lang::ASTNode* node) noexcept -> LineCol {
                 if (node == nullptr) {
                     return {};
                 }
@@ -504,42 +504,42 @@ void collectEnclosingScopes(
         }
     }
 
-    // Token-level fallback for broken files: locate `function ... sym(...)` headers directly.
+    // m_lang::Token-level fallback for broken files: locate `function ... sym(...)` headers directly.
     for (keel::usize i = 0u; i < tokens.size(); ++i) {
-        if (tokens[i].type == TokenType::KW_FUNCTION) {
+        if (tokens[i].type == m_lang::TokenType::KW_FUNCTION) {
             keel::usize scan = i + 1u;
             keel::usize eq = keel::kInvalidIndex;
-            while (scan < tokens.size() && tokens[scan].type != TokenType::NEWLINE &&
-                   tokens[scan].type != TokenType::LPAREN && tokens[scan].type != TokenType::END_OF_INPUT) {
-                if (tokens[scan].type == TokenType::ASSIGN) {
+            while (scan < tokens.size() && tokens[scan].type != m_lang::TokenType::NEWLINE &&
+                   tokens[scan].type != m_lang::TokenType::LPAREN && tokens[scan].type != m_lang::TokenType::END_OF_INPUT) {
+                if (tokens[scan].type == m_lang::TokenType::ASSIGN) {
                     eq = scan;
                     break;
                 }
                 ++scan;
             }
             const keel::usize s = (eq != keel::kInvalidIndex) ? (eq + 1u) : (i + 1u);
-            for (keel::usize k = s; k < tokens.size() && tokens[k].type != TokenType::NEWLINE; ++k) {
-                if (tokens[k].type == TokenType::COMMENT || tokens[k].type == TokenType::ELLIPSIS) {
+            for (keel::usize k = s; k < tokens.size() && tokens[k].type != m_lang::TokenType::NEWLINE; ++k) {
+                if (tokens[k].type == m_lang::TokenType::COMMENT || tokens[k].type == m_lang::TokenType::ELLIPSIS) {
                     continue;
                 }
-                if (tokens[k].type == TokenType::IDENTIFIER) {
+                if (tokens[k].type == m_lang::TokenType::IDENTIFIER) {
                     if (tokens[k].value.as_ref() == sym) {
                         return LineCol{keel::as<keel::u32>(tokens[k].line), keel::as<keel::u32>(tokens[k].col)};
                     }
                     break;
                 }
             }
-        } else if (tokens[i].type == TokenType::KW_CLASSDEF) {
-            ASTNode fake_cls(NodeType::CLASSDEF_DEF);
+        } else if (tokens[i].type == m_lang::TokenType::KW_CLASSDEF) {
+            m_lang::ASTNode fake_cls(NodeType::CLASSDEF_DEF);
             fake_cls.line = tokens[i].line;
             fake_cls.col = tokens[i].col;
             fake_cls.strValue = keel::String::from(sym);
             keel::usize k = i + 1u;
             keel::i32 pd = 0;
-            for (; k < tokens.size() && tokens[k].type != TokenType::NEWLINE; ++k) {
-                if (tokens[k].type == TokenType::LPAREN) ++pd;
-                else if (tokens[k].type == TokenType::RPAREN && pd > 0) --pd;
-                else if (pd == 0 && tokens[k].type == TokenType::IDENTIFIER) {
+            for (; k < tokens.size() && tokens[k].type != m_lang::TokenType::NEWLINE; ++k) {
+                if (tokens[k].type == m_lang::TokenType::LPAREN) ++pd;
+                else if (tokens[k].type == m_lang::TokenType::RPAREN && pd > 0) --pd;
+                else if (pd == 0 && tokens[k].type == m_lang::TokenType::IDENTIFIER) {
                     if (tokens[k].value.as_ref() == sym) {
                         return LineCol{keel::as<keel::u32>(tokens[k].line), keel::as<keel::u32>(tokens[k].col)};
                     }

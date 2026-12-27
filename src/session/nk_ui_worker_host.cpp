@@ -6,11 +6,11 @@ namespace numkit::ide {
 
 namespace {
 
-class WireCanvasRecorder final : public numkit::NkUiCanvas {
+class WireCanvasRecorder final : public numkit::nk_lang::UiCanvas {
 public:
     explicit WireCanvasRecorder(keel::Array<WireNkUiCmd>& cmds) noexcept : cmds_(cmds) {}
 
-    void fillRect(const numkit::NkUiRect& rect, keel::u32 rgba) override {
+    void fillRect(const numkit::nk_lang::UiRect& rect, keel::u32 rgba) override {
         WireNkUiCmd c;
         c.kind = NkUiCmdKind::CanvasFillRect;
         c.f0 = rect.x;
@@ -21,7 +21,7 @@ public:
         cmds_.push_back(keel::move(c));
     }
 
-    void fillRoundedRect(const numkit::NkUiRect& rect, keel::f64 radius, keel::u32 rgba) override {
+    void fillRoundedRect(const numkit::nk_lang::UiRect& rect, keel::f64 radius, keel::u32 rgba) override {
         WireNkUiCmd c;
         c.kind = NkUiCmdKind::CanvasFillRoundedRect;
         c.f0 = rect.x;
@@ -33,7 +33,7 @@ public:
         cmds_.push_back(keel::move(c));
     }
 
-    void strokePolyline(const numkit::NkUiRect& rect, keel::ArrayRef<keel::f64> samples,
+    void strokePolyline(const numkit::nk_lang::UiRect& rect, keel::ArrayRef<keel::f64> samples,
                         keel::i64 gridDivs, keel::f64 minY, keel::f64 maxY,
                         keel::u32 rgba, keel::f64 lineWidth) override {
         WireNkUiCmd c;
@@ -58,7 +58,7 @@ public:
         cmds_.push_back(keel::move(c));
     }
 
-    void drawText(const numkit::NkUiRect& rect, keel::StringRef text, keel::u32 rgba,
+    void drawText(const numkit::nk_lang::UiRect& rect, keel::StringRef text, keel::u32 rgba,
                   keel::f64 fontSize, keel::StringRef align) override {
         WireNkUiCmd c;
         c.kind = NkUiCmdKind::CanvasDrawText;
@@ -124,7 +124,7 @@ void NkUiWorkerHost::toast(keel::StringRef message, keel::StringRef variant) {
     pendingToasts_.push_back(keel::move(c));
 }
 
-void NkUiWorkerHost::pushBoxCmd(NkUiCmdKind kind, keel::u64 siteId, const numkit::NkUiBoxOpts& opts) {
+void NkUiWorkerHost::pushBoxCmd(NkUiCmdKind kind, keel::u64 siteId, const numkit::nk_lang::UiBoxOpts& opts) {
     WireNkUiCmd c;
     c.kind = kind;
     c.site_id = siteId;
@@ -147,19 +147,19 @@ void NkUiWorkerHost::pushScopeEnd() {
     cmds_.push_back(keel::move(c));
 }
 
-void NkUiWorkerHost::card(keel::u64 siteId, const numkit::NkUiBoxOpts& opts, keel::FunctionRef<void()> body) {
+void NkUiWorkerHost::card(keel::u64 siteId, const numkit::nk_lang::UiBoxOpts& opts, keel::FunctionRef<void()> body) {
     pushBoxCmd(NkUiCmdKind::CardBegin, siteId, opts);
     body();
     pushScopeEnd();
 }
 
-void NkUiWorkerHost::row(keel::u64 siteId, const numkit::NkUiBoxOpts& opts, keel::FunctionRef<void()> body) {
+void NkUiWorkerHost::row(keel::u64 siteId, const numkit::nk_lang::UiBoxOpts& opts, keel::FunctionRef<void()> body) {
     pushBoxCmd(NkUiCmdKind::RowBegin, siteId, opts);
     body();
     pushScopeEnd();
 }
 
-void NkUiWorkerHost::column(keel::u64 siteId, const numkit::NkUiBoxOpts& opts, keel::FunctionRef<void()> body) {
+void NkUiWorkerHost::column(keel::u64 siteId, const numkit::nk_lang::UiBoxOpts& opts, keel::FunctionRef<void()> body) {
     pushBoxCmd(NkUiCmdKind::ColumnBegin, siteId, opts);
     body();
     pushScopeEnd();
@@ -213,7 +213,7 @@ void NkUiWorkerHost::modal(keel::u64 siteId, keel::StringRef title,
     pushScopeEnd();
 }
 
-void NkUiWorkerHost::scrollArea(keel::u64 siteId, const numkit::NkUiBoxOpts& opts, keel::FunctionRef<void()> body) {
+void NkUiWorkerHost::scrollArea(keel::u64 siteId, const numkit::nk_lang::UiBoxOpts& opts, keel::FunctionRef<void()> body) {
     pushBoxCmd(NkUiCmdKind::ScrollAreaBegin, siteId, opts);
     body();
     pushScopeEnd();
@@ -400,20 +400,20 @@ void NkUiWorkerHost::setCanvasSize(keel::u64 siteId, keel::f64 w, keel::f64 h) {
     canvasSizes_.push_back(CanvasSize{siteId, cw, ch});
 }
 
-numkit::NkUiRect NkUiWorkerHost::lookupCanvasRect(keel::u64 siteId, keel::f64 defW, keel::f64 defH) const noexcept {
+numkit::nk_lang::UiRect NkUiWorkerHost::lookupCanvasRect(keel::u64 siteId, keel::f64 defW, keel::f64 defH) const noexcept {
     for (keel::usize i = 0u; i < canvasSizes_.size(); ++i) {
         if (canvasSizes_[i].site_id == siteId) {
-            return numkit::NkUiRect{0.0, 0.0, canvasSizes_[i].w, canvasSizes_[i].h};
+            return numkit::nk_lang::UiRect{0.0, 0.0, canvasSizes_[i].w, canvasSizes_[i].h};
         }
     }
-    return numkit::NkUiRect{0.0, 0.0, (defW > 0.0) ? defW : 640.0, (defH > 0.0) ? defH : 180.0};
+    return numkit::nk_lang::UiRect{0.0, 0.0, (defW > 0.0) ? defW : 640.0, (defH > 0.0) ? defH : 180.0};
 }
 
 void NkUiWorkerHost::canvasWidget(
     keel::u64 siteId, keel::f64 width, keel::f64 height,
-    keel::FunctionRef<void(numkit::NkUiCanvas&, const numkit::NkUiRect&)> draw
+    keel::FunctionRef<void(numkit::nk_lang::UiCanvas&, const numkit::nk_lang::UiRect&)> draw
 ) {
-    const numkit::NkUiRect rect = lookupCanvasRect(siteId, width, height);
+    const numkit::nk_lang::UiRect rect = lookupCanvasRect(siteId, width, height);
     WireNkUiCmd c;
     c.kind = NkUiCmdKind::CanvasWidget;
     c.site_id = siteId;
@@ -448,7 +448,7 @@ void NkUiWorkerHost::runPassWithSettle(keel::FunctionRef<void()> viewPass) {
     }
 }
 
-void NkUiWorkerHost::sendTree(const numkit::NkUiRunOpts& opts, bool active) {
+void NkUiWorkerHost::sendTree(const numkit::nk_lang::UiRunOpts& opts, bool active) {
     keel::ipc::IpcChannel* ch = nullptr;
     {
         keel::LockGuard<keel::Mutex> lock(eventMutex_);
@@ -528,7 +528,7 @@ bool NkUiWorkerHost::waitNextEvent(WireNkUiEvent& outEv, bool& outWoke) {
     }
 }
 
-void NkUiWorkerHost::run(const numkit::NkUiRunOpts& opts, keel::FunctionRef<void()> viewPass) {
+void NkUiWorkerHost::run(const numkit::nk_lang::UiRunOpts& opts, keel::FunctionRef<void()> viewPass) {
     {
         keel::LockGuard<keel::Mutex> lock(eventMutex_);
         events_.clear();
@@ -543,7 +543,7 @@ void NkUiWorkerHost::run(const numkit::NkUiRunOpts& opts, keel::FunctionRef<void
 
     struct RunGuard {
         NkUiWorkerHost& self;
-        const numkit::NkUiRunOpts& opts;
+        const numkit::nk_lang::UiRunOpts& opts;
         ~RunGuard() noexcept {
             self.running_.store(false, keel::MemoryOrder::Release);
             self.cmds_.clear();

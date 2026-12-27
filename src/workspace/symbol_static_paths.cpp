@@ -8,7 +8,7 @@
 #include <keel/fs.h>
 #include <keel/sync.h>
 #include <keel/time.h>
-#include <numkit/m_lang/m_parser.hpp>
+#include <numkit/m_lang/parser.hpp>
 
 namespace numkit::ide::symdef_detail {
 
@@ -74,7 +74,7 @@ void appendSplitPathEntries(
 /// Evaluates static MATLAB path expressions (`mfilename('fullpath')`, `fileparts`, `fullfile`,
 /// `genpath`, `pwd`, string vars) inside `ast` and appends `addpath(...)` directories to `io_dirs`.
 void extractStaticAddpathDirs(
-    const ASTNode* ast,
+    const m_lang::ASTNode* ast,
     keel::StringRef script_file,
     keel::StringRef script_dir,
     keel::StringRef fallback_cwd,
@@ -154,7 +154,7 @@ void extractStaticAddpathDirs(
 
     auto evalExpr = [&](
         auto& self,
-        const ASTNode* node,
+        const m_lang::ASTNode* node,
         const keel::Array<StaticStrVar>& scope_vars,
         keel::Array<keel::String>& out,
         keel::u32 depth
@@ -206,7 +206,7 @@ void extractStaticAddpathDirs(
 
         case NodeType::MATRIX_LITERAL: {
             if (node->children.size() == 1u && node->children[0u]) {
-                const ASTNode* row = node->children[0u].get();
+                const m_lang::ASTNode* row = node->children[0u].get();
                 keel::String combined;
                 bool ok = !row->children.empty();
                 for (keel::usize i = 0u; i < row->children.size(); ++i) {
@@ -338,7 +338,7 @@ void extractStaticAddpathDirs(
     };
 
     auto collectLoopStringItems = [&](
-        const ASTNode* range_expr,
+        const m_lang::ASTNode* range_expr,
         const keel::Array<StaticStrVar>& scope_vars,
         keel::Array<keel::String>& out_items
     ) {
@@ -351,7 +351,7 @@ void extractStaticAddpathDirs(
             return;
         }
         constexpr keel::usize kMaxLoopItems = 16u;
-        auto pushElem = [&](const ASTNode* elem) {
+        auto pushElem = [&](const m_lang::ASTNode* elem) {
             if (elem == nullptr || out_items.size() >= kMaxLoopItems) {
                 return;
             }
@@ -365,7 +365,7 @@ void extractStaticAddpathDirs(
             }
         };
         for (keel::usize r = 0u; r < range_expr->children.size() && out_items.size() < kMaxLoopItems; ++r) {
-            const ASTNode* row = range_expr->children[r].get();
+            const m_lang::ASTNode* row = range_expr->children[r].get();
             if (row == nullptr) {
                 continue;
             }
@@ -381,7 +381,7 @@ void extractStaticAddpathDirs(
 
     auto walkStmts = [&](
         auto& self,
-        const ASTNode* node,
+        const m_lang::ASTNode* node,
         keel::Array<StaticStrVar>& scope_vars,
         bool in_conditional,
         bool inside_function
@@ -400,7 +400,7 @@ void extractStaticAddpathDirs(
 
         case NodeType::CLASSDEF_DEF:
             for (keel::usize i = 0u; i < node->children.size(); ++i) {
-                const ASTNode* ch = node->children[i].get();
+                const m_lang::ASTNode* ch = node->children[i].get();
                 if (ch != nullptr && ch->type == NodeType::FUNCTION_DEF) {
                     keel::Array<StaticStrVar> fn_vars;
                     self(self, ch, fn_vars, false, true);

@@ -8,7 +8,7 @@
 #include <keel/fs.h>
 #include <keel/sync.h>
 #include <keel/time.h>
-#include <numkit/m_lang/m_parser.hpp>
+#include <numkit/m_lang/parser.hpp>
 
 namespace numkit::ide {
 using namespace symdef_detail;
@@ -422,21 +422,21 @@ namespace symdef_detail {
     return keel::String::from(base);
 }
 
-[[nodiscard]] keel::Array<Token> tokenizeSafe(keel::StringRef src) {
+[[nodiscard]] keel::Array<m_lang::Token> tokenizeSafe(keel::StringRef src) {
     try {
-        Lexer lex(src);
+        m_lang::Lexer lex(src);
         return lex.tokenize();
     } catch (...) {
         return {};
     }
 }
 
-[[nodiscard]] ASTNodePtr parseTokensSafe(keel::ArrayRef<Token> raw_tokens, bool allow_prefix_recovery) {
+[[nodiscard]] m_lang::ASTNodePtr parseTokensSafe(keel::ArrayRef<m_lang::Token> raw_tokens, bool allow_prefix_recovery) {
     if (raw_tokens.empty()) {
         return nullptr;
     }
     try {
-        Parser p(raw_tokens);
+        m_lang::Parser p(raw_tokens);
         return p.parse();
     } catch (...) {
     }
@@ -448,7 +448,7 @@ namespace symdef_detail {
     // end of the buffer do not wipe out earlier function/variable declarations.
     keel::Array<keel::usize> nl_ends;
     for (keel::usize i = 0u; i < raw_tokens.size(); ++i) {
-        if (raw_tokens[i].type == TokenType::NEWLINE) {
+        if (raw_tokens[i].type == m_lang::TokenType::NEWLINE) {
             nl_ends.push_back(i + 1u);
         }
     }
@@ -458,21 +458,21 @@ namespace symdef_detail {
         if (prefix_len == 0u || prefix_len >= raw_tokens.size()) {
             continue;
         }
-        keel::Array<Token> sub;
+        keel::Array<m_lang::Token> sub;
         sub.reserve(prefix_len + 1u);
         for (keel::usize i = 0u; i < prefix_len; ++i) {
             sub.push_back(raw_tokens[i].clone());
         }
-        Token eof_tok;
-        eof_tok.type = TokenType::END_OF_INPUT;
+        m_lang::Token eof_tok;
+        eof_tok.type = m_lang::TokenType::END_OF_INPUT;
         eof_tok.line = raw_tokens[prefix_len - 1u].line;
         eof_tok.col = raw_tokens[prefix_len - 1u].endCol;
         eof_tok.endLine = eof_tok.line;
         eof_tok.endCol = eof_tok.col;
         sub.push_back(keel::move(eof_tok));
         try {
-            Parser p(keel::move(sub));
-            ASTNodePtr ast = p.parse();
+            m_lang::Parser p(keel::move(sub));
+            m_lang::ASTNodePtr ast = p.parse();
             if (ast) {
                 return ast;
             }

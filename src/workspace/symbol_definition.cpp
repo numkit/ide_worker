@@ -8,7 +8,7 @@
 #include <keel/fs.h>
 #include <keel/sync.h>
 #include <keel/time.h>
-#include <numkit/m_lang/m_parser.hpp>
+#include <numkit/m_lang/parser.hpp>
 
 namespace numkit::ide {
 using namespace symdef_detail;
@@ -23,7 +23,7 @@ ResolveDefinitionResponse resolveSymbolDefinition(
         return out;
     }
 
-    const keel::Array<Token> tokens = tokenizeSafe(req.code.as_ref());
+    const keel::Array<m_lang::Token> tokens = tokenizeSafe(req.code.as_ref());
     if (tokens.empty()) {
         out.symbol_display = req.symbol.clone();
         return out;
@@ -35,8 +35,8 @@ ResolveDefinitionResponse resolveSymbolDefinition(
     // 1. Locate the target identifier token at (req.line, req.col).
     keel::usize target_raw_idx = keel::kInvalidIndex;
     for (keel::usize i = 0u; i < tokens.size(); ++i) {
-        const Token& tk = tokens[i];
-        if (tk.type != TokenType::IDENTIFIER || tk.line != q_line || tk.endLine != q_line) {
+        const m_lang::Token& tk = tokens[i];
+        if (tk.type != m_lang::TokenType::IDENTIFIER || tk.line != q_line || tk.endLine != q_line) {
             continue;
         }
         if (q_col >= tk.col && q_col <= tk.endCol) {
@@ -54,8 +54,8 @@ ResolveDefinitionResponse resolveSymbolDefinition(
     if (target_raw_idx == keel::kInvalidIndex && !req.symbol.empty() && isValidIdentName(req.symbol.as_ref())) {
         // Fallback: match req.symbol anywhere on req.line starting near q_col.
         for (keel::usize i = 0u; i < tokens.size(); ++i) {
-            const Token& tk = tokens[i];
-            if (tk.type == TokenType::IDENTIFIER && tk.line == q_line && tk.value.as_ref() == req.symbol.as_ref()) {
+            const m_lang::Token& tk = tokens[i];
+            if (tk.type == m_lang::TokenType::IDENTIFIER && tk.line == q_line && tk.value.as_ref() == req.symbol.as_ref()) {
                 target_raw_idx = i;
                 break;
             }
@@ -65,7 +65,7 @@ ResolveDefinitionResponse resolveSymbolDefinition(
         return out;
     }
 
-    const Token& target_tok = tokens[target_raw_idx];
+    const m_lang::Token& target_tok = tokens[target_raw_idx];
     const keel::StringRef target_sym = target_tok.value.as_ref();
     out.symbol_display = keel::String::from(target_sym);
 
@@ -74,8 +74,8 @@ ResolveDefinitionResponse resolveSymbolDefinition(
     compact_to_raw.reserve(tokens.size());
     keel::usize target_compact_idx = keel::kInvalidIndex;
     for (keel::usize i = 0u; i < tokens.size(); ++i) {
-        const TokenType tt = tokens[i].type;
-        if (tt == TokenType::COMMENT || tt == TokenType::ELLIPSIS) {
+        const m_lang::TokenType tt = tokens[i].type;
+        if (tt == m_lang::TokenType::COMMENT || tt == m_lang::TokenType::ELLIPSIS) {
             continue;
         }
         if (i == target_raw_idx) {
@@ -90,29 +90,29 @@ ResolveDefinitionResponse resolveSymbolDefinition(
     keel::Array<keel::String> chain;
     if (target_compact_idx != keel::kInvalidIndex && target_compact_idx > 0u) {
         const keel::usize prev_raw = compact_to_raw[target_compact_idx - 1u];
-        if (tokens[prev_raw].type == TokenType::DOT) {
+        if (tokens[prev_raw].type == m_lang::TokenType::DOT) {
             is_member_segment = true;
             keel::Array<keel::String> rev_chain;
             rev_chain.push_back(keel::String::from(target_sym));
             keel::usize cursor = target_compact_idx;
             while (cursor >= 2u) {
                 const keel::usize dot_raw = compact_to_raw[cursor - 1u];
-                if (tokens[dot_raw].type != TokenType::DOT) {
+                if (tokens[dot_raw].type != m_lang::TokenType::DOT) {
                     break;
                 }
                 keel::usize lhs_pos = cursor - 2u;
                 // Skip balanced indexing `(...)` or `{...}` (e.g. `cfg(1).gain`) back to root identifier.
                 while (lhs_pos > 0u &&
-                       (tokens[compact_to_raw[lhs_pos]].type == TokenType::RPAREN ||
-                        tokens[compact_to_raw[lhs_pos]].type == TokenType::RBRACE)) {
+                       (tokens[compact_to_raw[lhs_pos]].type == m_lang::TokenType::RPAREN ||
+                        tokens[compact_to_raw[lhs_pos]].type == m_lang::TokenType::RBRACE)) {
                     had_subscript = true;
-                    const TokenType close_tt = tokens[compact_to_raw[lhs_pos]].type;
-                    const TokenType open_tt = (close_tt == TokenType::RPAREN) ? TokenType::LPAREN : TokenType::LBRACE;
+                    const m_lang::TokenType close_tt = tokens[compact_to_raw[lhs_pos]].type;
+                    const m_lang::TokenType open_tt = (close_tt == m_lang::TokenType::RPAREN) ? m_lang::TokenType::LPAREN : m_lang::TokenType::LBRACE;
                     keel::i32 depth = 1;
                     bool matched_open = false;
                     while (lhs_pos > 0u) {
                         --lhs_pos;
-                        const TokenType cur_tt = tokens[compact_to_raw[lhs_pos]].type;
+                        const m_lang::TokenType cur_tt = tokens[compact_to_raw[lhs_pos]].type;
                         if (cur_tt == close_tt) {
                             ++depth;
                         } else if (cur_tt == open_tt) {
@@ -133,7 +133,7 @@ ResolveDefinitionResponse resolveSymbolDefinition(
                     break;
                 }
                 const keel::usize lhs_raw = compact_to_raw[lhs_pos];
-                if (tokens[lhs_raw].type == TokenType::IDENTIFIER) {
+                if (tokens[lhs_raw].type == m_lang::TokenType::IDENTIFIER) {
                     rev_chain.push_back(tokens[lhs_raw].value.clone());
                     cursor = lhs_pos;
                 } else {
@@ -155,14 +155,14 @@ ResolveDefinitionResponse resolveSymbolDefinition(
     bool is_call_site = false;
     if (!is_member_segment && target_compact_idx != keel::kInvalidIndex &&
         target_compact_idx + 1u < compact_to_raw.size() &&
-        tokens[compact_to_raw[target_compact_idx + 1u]].type == TokenType::LPAREN) {
+        tokens[compact_to_raw[target_compact_idx + 1u]].type == m_lang::TokenType::LPAREN) {
         keel::i32 depth = 0;
         keel::usize after_rparen = keel::kInvalidIndex;
         for (keel::usize c = target_compact_idx + 1u; c < compact_to_raw.size(); ++c) {
-            const TokenType tt = tokens[compact_to_raw[c]].type;
-            if (tt == TokenType::LPAREN) {
+            const m_lang::TokenType tt = tokens[compact_to_raw[c]].type;
+            if (tt == m_lang::TokenType::LPAREN) {
                 ++depth;
-            } else if (tt == TokenType::RPAREN) {
+            } else if (tt == m_lang::TokenType::RPAREN) {
                 --depth;
                 if (depth == 0) {
                     after_rparen = c + 1u;
@@ -172,7 +172,7 @@ ResolveDefinitionResponse resolveSymbolDefinition(
         }
         is_call_site = (after_rparen == keel::kInvalidIndex ||
                         after_rparen >= compact_to_raw.size() ||
-                        tokens[compact_to_raw[after_rparen]].type != TokenType::ASSIGN);
+                        tokens[compact_to_raw[after_rparen]].type != m_lang::TokenType::ASSIGN);
     }
 
     // 2. Determine active directory for relative/`private/`/`+pkg`/`@Class` lookups.
@@ -189,7 +189,7 @@ ResolveDefinitionResponse resolveSymbolDefinition(
         }
     }
 
-    const ASTNodePtr ast = parseTokensSafe(tokens.as_ref(), /*allow_prefix_recovery=*/true);
+    const m_lang::ASTNodePtr ast = parseTokensSafe(tokens.as_ref(), /*allow_prefix_recovery=*/true);
     ScopeChain scopes;
     if (ast) {
         collectEnclosingScopes(ast.get(), q_line, total_lines, scopes);
@@ -212,8 +212,8 @@ ResolveDefinitionResponse resolveSymbolDefinition(
         const keel::StringRef buf_dir = !buf.file_path.empty() && hasDirSeparator(buf.file_path.as_ref())
             ? keel::path_dirname(buf.file_path.as_ref())
             : active_dir.as_ref();
-        const keel::Array<Token> buf_toks = tokenizeSafe(buf.code.as_ref());
-        const ASTNodePtr buf_ast = parseTokensSafe(buf_toks.as_ref(), /*allow_prefix_recovery=*/true);
+        const keel::Array<m_lang::Token> buf_toks = tokenizeSafe(buf.code.as_ref());
+        const m_lang::ASTNodePtr buf_ast = parseTokensSafe(buf_toks.as_ref(), /*allow_prefix_recovery=*/true);
         if (buf_ast) {
             const keel::StringRef buf_file = !buf.file_path.empty() ? buf.file_path.as_ref() : buf.title.as_ref();
             extractStaticAddpathDirs(buf_ast.get(), buf_file, buf_dir, snap.cwd.as_ref(), primary_roots);
@@ -252,14 +252,14 @@ ResolveDefinitionResponse resolveSymbolDefinition(
     // ── Case 0: Superclass-qualified call (`obj@Base(...)` or `method@Base(obj, ...)`) ──
     if (!is_member_segment && target_compact_idx != keel::kInvalidIndex &&
         target_compact_idx + 2u < compact_to_raw.size() &&
-        tokens[compact_to_raw[target_compact_idx + 1u]].type == TokenType::AT &&
-        tokens[compact_to_raw[target_compact_idx + 2u]].type == TokenType::IDENTIFIER) {
+        tokens[compact_to_raw[target_compact_idx + 1u]].type == m_lang::TokenType::AT &&
+        tokens[compact_to_raw[target_compact_idx + 2u]].type == m_lang::TokenType::IDENTIFIER) {
         keel::String qual_base = tokens[compact_to_raw[target_compact_idx + 2u]].value.clone();
         keel::StringRef leaf_base = qual_base.as_ref();
         keel::usize scan_c = target_compact_idx + 3u;
         while (scan_c + 1u < compact_to_raw.size() &&
-               tokens[compact_to_raw[scan_c]].type == TokenType::DOT &&
-               tokens[compact_to_raw[scan_c + 1u]].type == TokenType::IDENTIFIER) {
+               tokens[compact_to_raw[scan_c]].type == m_lang::TokenType::DOT &&
+               tokens[compact_to_raw[scan_c + 1u]].type == m_lang::TokenType::IDENTIFIER) {
             qual_base.push_back('.');
             const keel::String& seg = tokens[compact_to_raw[scan_c + 1u]].value;
             qual_base.append(seg.as_ref());
@@ -267,8 +267,8 @@ ResolveDefinitionResponse resolveSymbolDefinition(
             scan_c += 2u;
         }
 
-        const ASTNode* cur_cls = scopes.enclosingClass;
-        const ASTNode* cur_fn = !scopes.functions.empty() ? scopes.functions.back() : nullptr;
+        const m_lang::ASTNode* cur_cls = scopes.enclosingClass;
+        const m_lang::ASTNode* cur_fn = !scopes.functions.empty() ? scopes.functions.back() : nullptr;
         const bool is_ctor_self =
             cur_cls != nullptr && cur_fn != nullptr &&
             cur_fn->strValue.as_ref() == cur_cls->strValue.as_ref() &&
@@ -277,7 +277,7 @@ ResolveDefinitionResponse resolveSymbolDefinition(
         const keel::StringRef desired_member = is_ctor_self ? leaf_base : target_sym;
 
         if (ast && qual_base.as_ref().find('.') == keel::kInvalidIndex) {
-            if (const ASTNode* local_sup = findClassNodeInAst(ast.get(), qual_base.as_ref())) {
+            if (const m_lang::ASTNode* local_sup = findClassNodeInAst(ast.get(), qual_base.as_ref())) {
                 if (const LineCol hit = findMemberInClassNode(local_sup, tokens.as_ref(), desired_member); hit.valid()) {
                     return makeLocationResp({}, hit, desired_member);
                 }
@@ -330,8 +330,8 @@ ResolveDefinitionResponse resolveSymbolDefinition(
     // ── Case A: Dotted member access (`obj.method`, `pkg.sub.fn`, `ClassName.const`, `s.field`) ──
     if (is_member_segment) {
         if (scopes.enclosingClass != nullptr && chain.size() == 2u) {
-            const ASTNode* cls = scopes.enclosingClass;
-            const ASTNode* cur_fn = !scopes.functions.empty() ? scopes.functions.back() : nullptr;
+            const m_lang::ASTNode* cls = scopes.enclosingClass;
+            const m_lang::ASTNode* cur_fn = !scopes.functions.empty() ? scopes.functions.back() : nullptr;
             const bool is_self_param =
                 cur_fn != nullptr && !isMethodStatic(cur_fn) && !cur_fn->paramNames.empty() &&
                 cur_fn->paramNames[0u].as_ref() == chain[0u].as_ref();
@@ -392,7 +392,7 @@ ResolveDefinitionResponse resolveSymbolDefinition(
                     }
                     // Check classdef defined in active buffer first when chain.size() == 2
                     if (chain.size() == 2u && ast) {
-                        if (const ASTNode* local_cls = findClassNodeInAst(ast.get(), chain[0u].as_ref())) {
+                        if (const m_lang::ASTNode* local_cls = findClassNodeInAst(ast.get(), chain[0u].as_ref())) {
                             if (const LineCol hit = findMemberInClassNode(local_cls, tokens.as_ref(), target_sym); hit.valid()) {
                                 return makeLocationResp({}, hit, target_sym);
                             }
@@ -430,7 +430,7 @@ ResolveDefinitionResponse resolveSymbolDefinition(
                 keel::String ctor_name;
                 if (!scopes.functions.empty()) {
                     for (keel::usize fi = scopes.functions.size(); fi > 0u && ctor_name.empty(); --fi) {
-                        const ASTNode* fn = scopes.functions[fi - 1u];
+                        const m_lang::ASTNode* fn = scopes.functions[fi - 1u];
                         if (!fn->children.empty() && fn->children[0u]) {
                             ctor_name = findFirstConstructorTypeInBlock(fn->children[0u].get(), chain[0u].as_ref(), q_line);
                             if (ctor_name.empty()) {
@@ -445,7 +445,7 @@ ResolveDefinitionResponse resolveSymbolDefinition(
                     }
                 }
                 if (!ctor_name.empty()) {
-                    if (const ASTNode* local_cls = findClassNodeInAst(ast.get(), ctor_name.as_ref())) {
+                    if (const m_lang::ASTNode* local_cls = findClassNodeInAst(ast.get(), ctor_name.as_ref())) {
                         if (const LineCol hit = findMemberInClassNode(local_cls, tokens.as_ref(), target_sym); hit.valid()) {
                             return makeLocationResp({}, hit, target_sym);
                         }
@@ -477,7 +477,7 @@ ResolveDefinitionResponse resolveSymbolDefinition(
                 LineCol field_hit{};
                 if (!scopes.functions.empty()) {
                     for (keel::usize fi = scopes.functions.size(); fi > 0u && !field_hit.valid(); --fi) {
-                        const ASTNode* fn = scopes.functions[fi - 1u];
+                        const m_lang::ASTNode* fn = scopes.functions[fi - 1u];
                         if (!fn->children.empty() && fn->children[0u]) {
                             field_hit = findStructFieldAssignInBlock(fn->children[0u].get(), tokens.as_ref(), chain.as_ref(), q_line);
                             if (!field_hit.valid()) {
@@ -571,7 +571,7 @@ ResolveDefinitionResponse resolveSymbolDefinition(
     auto findScopedLocalBinding = [&](keel::i32 max_l) noexcept -> LineCol {
         if (!scopes.functions.empty()) {
             for (keel::usize fi = scopes.functions.size(); fi > 0u; --fi) {
-                const ASTNode* fn = scopes.functions[fi - 1u];
+                const m_lang::ASTNode* fn = scopes.functions[fi - 1u];
                 if (const LineCol param_hit = findFunctionParamOrReturnPos(tokens.as_ref(), fn, target_sym); param_hit.valid()) {
                     return param_hit;
                 }
@@ -602,7 +602,7 @@ ResolveDefinitionResponse resolveSymbolDefinition(
 
     // 3. Enclosing classdef or local subfunctions in active buffer (including fallback token scan on syntax error)
     if (ast) {
-        if (const ASTNode* local_cls = findClassNodeInAst(ast.get(), target_sym)) {
+        if (const m_lang::ASTNode* local_cls = findClassNodeInAst(ast.get(), target_sym)) {
             if (const LineCol ctor = findMemberInClassNode(local_cls, tokens.as_ref(), target_sym); ctor.valid()) {
                 return makeLocationResp({}, ctor, target_sym);
             }

@@ -9,10 +9,10 @@
 #include <keel/math.h>
 #include <keel/memory.h>
 #include <keel/array.h>
-#include <numkit/m_lang/m_lexer.hpp>
-#include <numkit/m_lang/m_parser.hpp>
-#include <numkit/nk_lang/nk_resolver.hpp>
-#include <numkit/nk_lang/nk_runtime.hpp>
+#include <numkit/m_lang/lexer.hpp>
+#include <numkit/m_lang/parser.hpp>
+#include <numkit/nk_lang/resolver.hpp>
+#include <numkit/nk_lang/runtime.hpp>
 #include <numkit/value/error.hpp>
 #include <numkit/value/sparse_ops.hpp>
 #include <numkit/value/table_payload.hpp>
@@ -556,8 +556,8 @@ void handleCheckSyntax(Engine& engine, const keel::ipc::Frame& req, keel::ipc::I
     const CheckSyntaxRequest& creq = dec.value();
     CheckSyntaxResponse resp;
     try {
-        if (isNkFilePath(creq.script_file.as_ref())) {
-            NkResolveOptions ro;
+        if (nk_lang::isFilePath(creq.script_file.as_ref())) {
+            nk_lang::ResolveOptions ro;
             ro.isEntryScript = true;
             ro.fs = &engine.fsContext();
             const keel::StringRef sf = creq.script_file.as_ref();
@@ -569,14 +569,14 @@ void handleCheckSyntax(Engine& engine, const keel::ipc::Frame& req, keel::ipc::I
             } else {
                 ro.entryVirtualPath = keel::path_join(engine.cwd().as_ref(), sf);
             }
-            NkResolvedProgram resolved = resolveNkSource(creq.code.as_ref(), ro, engine.allocator());
+            nk_lang::ResolvedProgram resolved = nk_lang::resolveSource(creq.code.as_ref(), ro, engine.allocator());
             for (keel::usize i = 0u; i < resolved.diagnostics.size(); ++i) {
-                const NkDiagnostic& nd = resolved.diagnostics[i];
+                const nk_lang::Diagnostic& nd = resolved.diagnostics[i];
                 WireDiagnostic d;
                 d.line = (nd.line > 0u) ? nd.line : 1u;
                 d.col = (nd.col > 0u) ? (nd.col - 1u) : 0u;
                 d.end_col = d.col + ((nd.length > 0u) ? nd.length : 1u);
-                d.severity = (nd.severity == NkDiagSeverity::Warning)
+                d.severity = (nd.severity == nk_lang::DiagSeverity::Warning)
                     ? WireDiagSeverity::Warning
                     : WireDiagSeverity::Error;
                 d.code = nd.code.clone();
@@ -584,9 +584,9 @@ void handleCheckSyntax(Engine& engine, const keel::ipc::Frame& req, keel::ipc::I
                 resp.diagnostics.push_back(keel::move(d));
             }
         } else {
-            Lexer lx(creq.code.as_ref());
+            m_lang::Lexer lx(creq.code.as_ref());
             auto tokens = lx.tokenize();
-            Parser ps(keel::move(tokens));
+            m_lang::Parser ps(keel::move(tokens));
             keel::discard(ps.parse());
         }
     } catch (const Error& e) {
