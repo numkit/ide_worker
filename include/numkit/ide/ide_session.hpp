@@ -2,21 +2,23 @@
 
 #include <keel/ipc.h>
 #include <keel/smart_ptr.h>
-#include <numkit/bundle/standard_engine.hpp>
+#include <numkit/engine/engine.hpp>
 #include <numkit/ide/ide_protocol.hpp>
 
 namespace numkit::ide {
 
 class IdeSession {
 public:
-    IdeSession();
+    using EngineInitFn = void (*)(Engine&);
+
+    explicit IdeSession(EngineInitFn initFn = nullptr);
     ~IdeSession();
 
     IdeSession(const IdeSession&) = delete;
     IdeSession& operator=(const IdeSession&) = delete;
 
-    [[nodiscard]] StandardEngine& engine() noexcept;
-    [[nodiscard]] const StandardEngine& engine() const noexcept;
+    [[nodiscard]] Engine& engine() noexcept;
+    [[nodiscard]] const Engine& engine() const noexcept;
 
     /// Configures an isolated sandbox root for NKIP incremental VFS sync (primarily for tests).
     void setVfsSandboxRoot(keel::StringRef root);

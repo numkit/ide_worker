@@ -200,7 +200,7 @@ struct LiveFigureWatch {
 };
 
 struct IdeSession::Impl {
-    StandardEngine engine_;
+    Engine engine_;
     DebugSession debugSession_;
     DebugSession::Snapshot pausedSnap_{};
     keel::String debugScriptDir_{};
@@ -229,7 +229,7 @@ struct IdeSession::Impl {
     VfsSyncTracker vfsTracker_{};
     keel::UniquePtr<NkUiWorkerHost> nkUiHost_{};
 
-    Impl();
+    explicit Impl(EngineInitFn initFn = nullptr);
     ~Impl();
 
     void pushVfsDeltaIfEnabled(keel::ipc::IpcChannel& channel);

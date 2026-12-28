@@ -151,12 +151,12 @@ void projectHeatmapAxes(
 
 } // namespace worker_detail
 
-keel::u64 currentSceneGeneration(const StandardEngine& engine) noexcept {
+keel::u64 currentSceneGeneration(const Engine& engine) noexcept {
     const gfx::GraphicsScene& scene = numkit::gfx::scene(engine);
     return scene.generation() + worker_detail::uiPatchGeneration(scene);
 }
 
-FigureListResponse buildFigureListResponse(const StandardEngine& engine) {
+FigureListResponse buildFigureListResponse(const Engine& engine) {
     const gfx::GraphicsScene& scene = numkit::gfx::scene(engine);
     worker_detail::pruneGrid2DCacheForScene(scene);
     const keel::u64 ui_gen = worker_detail::uiPatchGeneration(scene);
@@ -208,7 +208,7 @@ FigureListResponse buildFigureListResponse(const StandardEngine& engine) {
 }
 
 FigureViewResponse buildFigureViewResponse(
-    StandardEngine& engine,
+    Engine& engine,
     const FigureViewRequest& req
 ) {
     FigureViewResponse resp;

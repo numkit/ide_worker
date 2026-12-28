@@ -5,35 +5,33 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    foreach(_ig_env "$ENV{USERPROFILE}" "$ENV{HOME}")
+        if(NOT "${_ig_env}" STREQUAL "")
+            file(TO_CMAKE_PATH "${_ig_env}/.numkit" _ig_pfx)
+            list(APPEND CMAKE_IGNORE_PREFIX_PATH "${_ig_pfx}")
+        endif()
+    endforeach()
+endif()
+
 include(FetchContent)
 
-if(NOT TARGET numkit)
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../engine/CMakeLists.txt")
-        set(NUMKIT_BUILD_CLI OFF CACHE BOOL "" FORCE)
-        set(NUMKIT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-        add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../engine" _deps/engine)
-    else()
-        FetchContent_Declare(
-            numkit_engine
-            GIT_REPOSITORY https://github.com/numkit/engine.git
-            GIT_TAG main
-        )
-        FetchContent_MakeAvailable(numkit_engine)
+foreach(_iw_dep engine m_lang nk_lang io hdf5 graphics)
+    if(NOT TARGET numkit_${_iw_dep})
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../${_iw_dep}/CMakeLists.txt")
+            set(NUMKIT_BUILD_CLI OFF CACHE BOOL "" FORCE)
+            set(NUMKIT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+            add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../${_iw_dep}" _deps/numkit_${_iw_dep})
+        else()
+            FetchContent_Declare(
+                numkit_${_iw_dep}
+                GIT_REPOSITORY https://github.com/numkit/${_iw_dep}.git
+                GIT_TAG main
+            )
+            FetchContent_MakeAvailable(numkit_${_iw_dep})
+        endif()
     endif()
-endif()
-
-if(NOT TARGET numkit_graphics)
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../graphics/CMakeLists.txt")
-        add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../graphics" _deps/engine_graphics)
-    else()
-        FetchContent_Declare(
-            numkit_graphics
-            GIT_REPOSITORY https://github.com/numkit/graphics.git
-            GIT_TAG main
-        )
-        FetchContent_MakeAvailable(numkit_graphics)
-    endif()
-endif()
+endforeach()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../ide/include/numkit/ide/ide_protocol.hpp")
     set(_NUMKIT_IDE_PROTOCOL_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/../ide/include")
@@ -139,8 +137,8 @@ target_include_directories(numkit_ide_worker
 )
 
 target_link_libraries(numkit_ide_worker
-    PUBLIC numkit numkit_graphics keel::ipc
-    PRIVATE keel::imagefile
+    PUBLIC numkit_engine numkit_graphics keel::ipc
+    PRIVATE numkit_m_lang numkit_nk_lang numkit_io numkit_hdf5 keel::imagefile
 )
 
 if(MSVC)
@@ -165,12 +163,48 @@ if(NUMKIT_IDE_WORKER_BUILD_TESTS AND NUMKIT_BUILD_TESTS)
         FetchContent_MakeAvailable(googletest)
     endif()
 
+    set(_iw_saved_bt ${NUMKIT_BUILD_TESTS})
+    set(NUMKIT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    foreach(_iw_tdep math linalg dsp ode optim str time table crypto pkg)
+        if(NOT TARGET numkit_${_iw_tdep})
+            if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../${_iw_tdep}/CMakeLists.txt")
+                add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../${_iw_tdep}" _deps/numkit_${_iw_tdep})
+            else()
+                FetchContent_Declare(
+                    numkit_${_iw_tdep}
+                    GIT_REPOSITORY https://github.com/numkit/${_iw_tdep}.git
+                    GIT_TAG main
+                )
+                FetchContent_MakeAvailable(numkit_${_iw_tdep})
+            endif()
+        endif()
+    endforeach()
+    set(NUMKIT_BUILD_TESTS ${_iw_saved_bt} CACHE BOOL "" FORCE)
+
     add_executable(numkit_ide_worker_test
         tests/cpp_api_test.cpp
         tests/ide_session_test.cpp
         tests/nk_ui_ipc_test.cpp
     )
-    target_link_libraries(numkit_ide_worker_test PRIVATE numkit_ide_worker numkit_graphics numkit GTest::gtest_main)
+    target_link_libraries(numkit_ide_worker_test PRIVATE
+        numkit_ide_worker
+        numkit_graphics
+        numkit_m_lang
+        numkit_nk_lang
+        numkit_io
+        numkit_hdf5
+        numkit_math
+        numkit_linalg
+        numkit_dsp
+        numkit_ode
+        numkit_optim
+        numkit_str
+        numkit_time
+        numkit_table
+        numkit_crypto
+        numkit_pkg
+        GTest::gtest_main
+    )
     if(MSVC)
         target_compile_options(numkit_ide_worker_test PRIVATE /W4 /MP /bigobj)
     endif()

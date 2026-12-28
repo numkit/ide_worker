@@ -1,3 +1,4 @@
+#include "test_engine.hpp"
 #include <gtest/gtest.h>
 
 #include <keel/format.h>
@@ -134,7 +135,7 @@ TEST(IdeSessionTest, WorkspaceAndBinaryTilesAllTypes)
     keel::ipc::IpcChannel client = keel::move(pair.value().first);
     keel::ipc::IpcChannel server = keel::move(pair.value().second);
 
-    IdeSession session;
+    IdeSession session(&numkit::test_support::installIdeTestModules);
     auto thr = keel::Thread::spawn([&]() {
         (void)session.runBlocking(server);
     }, "ide-test-worker");
@@ -452,7 +453,7 @@ TEST(IdeSessionTest, CancelInfiniteLoopAndRecover)
     keel::ipc::IpcChannel client = keel::move(pair.value().first);
     keel::ipc::IpcChannel server = keel::move(pair.value().second);
 
-    IdeSession session;
+    IdeSession session(&numkit::test_support::installIdeTestModules);
     auto thr = keel::Thread::spawn([&]() {
         (void)session.runBlocking(server);
     }, "ide-cancel-worker");
@@ -565,7 +566,7 @@ TEST(IdeSessionTest, DebugBreakpointsStepCallStackAndSyntaxCheck)
     keel::ipc::IpcChannel client = keel::move(pair_res.value().first);
     keel::ipc::IpcChannel server = keel::move(pair_res.value().second);
 
-    IdeSession session;
+    IdeSession session(&numkit::test_support::installIdeTestModules);
     auto thr = keel::Thread::spawn([&]() {
         (void)session.runBlocking(server);
     }, "ide-dbg-srv");
@@ -686,7 +687,7 @@ TEST(IdeSessionTest, MultiClientEndpointAndBroadcast)
     keel::ipc::IpcChannel primary = keel::move(pair_res.value().first);
     keel::ipc::IpcChannel server = keel::move(pair_res.value().second);
 
-    IdeSession session;
+    IdeSession session(&numkit::test_support::installIdeTestModules);
     auto thr = keel::Thread::spawn([&]() {
         (void)session.runBlocking(server);
     }, "ide-multi-srv");
@@ -893,7 +894,7 @@ TEST(IdeSessionTest, FigureLodHitTestInteractAndExport)
     keel::ipc::IpcChannel client = keel::move(pair_res.value().first);
     keel::ipc::IpcChannel server = keel::move(pair_res.value().second);
 
-    IdeSession session;
+    IdeSession session(&numkit::test_support::installIdeTestModules);
     auto thr = keel::Thread::spawn([&]() {
         (void)session.runBlocking(server);
     }, "ide-fig-srv");
@@ -1117,7 +1118,7 @@ TEST(IdeSessionTest, EvalErrorPropagatesCrossFileStackTrace)
     keel::ipc::IpcChannel client = keel::move(pair.value().first);
     keel::ipc::IpcChannel server_ch = keel::move(pair.value().second);
 
-    IdeSession session;
+    IdeSession session(&numkit::test_support::installIdeTestModules);
     auto thr = keel::Thread::spawn([&]() { (void)session.runBlocking(server_ch); });
     ASSERT_TRUE(thr.is_ok());
 
@@ -1159,7 +1160,7 @@ TEST(IdeSessionTest, ComplexAndSparseDisplayClassNames)
     keel::ipc::IpcChannel client = keel::move(pair.value().first);
     keel::ipc::IpcChannel server = keel::move(pair.value().second);
 
-    IdeSession session;
+    IdeSession session(&numkit::test_support::installIdeTestModules);
     auto thr = keel::Thread::spawn([&]() {
         (void)session.runBlocking(server);
     }, "ide-class-names");
@@ -1248,7 +1249,7 @@ TEST(IdeSessionTest, ClcEmitsClearScreenInEvalAndDebug)
     keel::ipc::IpcChannel client = keel::move(pair.value().first);
     keel::ipc::IpcChannel server = keel::move(pair.value().second);
 
-    IdeSession session;
+    IdeSession session(&numkit::test_support::installIdeTestModules);
     auto thr = keel::Thread::spawn([&]() {
         (void)session.runBlocking(server);
     }, "ide-clc-test");
@@ -1455,7 +1456,7 @@ TEST(IdeSessionTest, RunFunctionAndClassdefFilesAndMinrhsError)
     keel::ipc::IpcChannel client = keel::move(pair.value().first);
     keel::ipc::IpcChannel server = keel::move(pair.value().second);
 
-    IdeSession session;
+    IdeSession session(&numkit::test_support::installIdeTestModules);
     auto thr = keel::Thread::spawn([&]() {
         (void)session.runBlocking(server);
     }, "ide-fn-run-test");
@@ -1730,7 +1731,7 @@ TEST(IdeSessionTest, ResolveSymbolDefinitionAndNonBlockingLookup)
     keel::ipc::IpcChannel client = keel::move(pair.value().first);
     keel::ipc::IpcChannel server = keel::move(pair.value().second);
 
-    IdeSession session;
+    IdeSession session(&numkit::test_support::installIdeTestModules);
     session.engine().setCwd(root.as_ref());
 
     auto thr = keel::Thread::spawn([&]() {
@@ -2409,7 +2410,7 @@ TEST(IdeSessionTest, OptInEngineTelemetryLiveCpuRamAndIdleSettle)
     keel::ipc::IpcChannel client = keel::move(pair.value().first);
     keel::ipc::IpcChannel server = keel::move(pair.value().second);
 
-    IdeSession session;
+    IdeSession session(&numkit::test_support::installIdeTestModules);
     auto thr = keel::Thread::spawn([&]() {
         (void)session.runBlocking(server);
     }, "ide-test-telemetry");
@@ -2573,7 +2574,7 @@ TEST(IdeSessionTest, CurvilinearSurfaceNodeBudgetAndConstantLineAlignment)
     keel::ipc::IpcChannel client = keel::move(pair.value().first);
     keel::ipc::IpcChannel server = keel::move(pair.value().second);
 
-    IdeSession session;
+    IdeSession session(&numkit::test_support::installIdeTestModules);
     auto thr = keel::Thread::spawn([&]() {
         (void)session.runBlocking(server);
     }, "ide-test-surface");
@@ -2748,7 +2749,7 @@ TEST(IdeSessionTest, FileBreakpointsDoNotCrossTriggerAndCancelInterruptsDebugCon
     keel::ipc::IpcChannel server = keel::move(pair.value().first);
     keel::ipc::IpcChannel client = keel::move(pair.value().second);
 
-    IdeSession session;
+    IdeSession session(&numkit::test_support::installIdeTestModules);
     auto thr = keel::Thread::spawn([&]() {
         keel::discard(session.runBlocking(server));
     }, "ide-dbg-test");
@@ -2958,7 +2959,7 @@ TEST(IdeSessionTest, LiveDrawnowStreamingAndMidEvalInteractivity) {
     keel::ipc::IpcChannel client = keel::move(pair_res.value().first);
     keel::ipc::IpcChannel server = keel::move(pair_res.value().second);
 
-    IdeSession session;
+    IdeSession session(&numkit::test_support::installIdeTestModules);
     auto thr = keel::Thread::spawn([&]() {
         (void)session.runBlocking(server);
     }, "nk-live-fig-test");
@@ -3080,7 +3081,7 @@ TEST(IdeSessionTest, DebugSessionLiveStdoutAndCoherentBackpressure) {
     keel::ipc::IpcChannel client = keel::move(pair_res.value().first);
     keel::ipc::IpcChannel server = keel::move(pair_res.value().second);
 
-    IdeSession session;
+    IdeSession session(&numkit::test_support::installIdeTestModules);
     auto thr = keel::Thread::spawn([&]() {
         (void)session.runBlocking(server);
     }, "nk-dbg-live-test");
@@ -3316,7 +3317,7 @@ TEST(IdeSessionTest, Hdf5StreamingInspectorGroupsJsonCompoundAndHyperslabTiles)
     keel::ipc::IpcChannel client = keel::move(pair.value().first);
     keel::ipc::IpcChannel server = keel::move(pair.value().second);
 
-    IdeSession session;
+    IdeSession session(&numkit::test_support::installIdeTestModules);
     auto thr = keel::Thread::spawn([&]() {
         (void)session.runBlocking(server);
     }, "ide-test-h5");
@@ -3571,7 +3572,7 @@ TEST(IdeSessionTest, PolarScatterProjectsPointsSizesAndCData)
     keel::ipc::IpcChannel client = keel::move(pair.value().first);
     keel::ipc::IpcChannel server_ch = keel::move(pair.value().second);
 
-    IdeSession session;
+    IdeSession session(&numkit::test_support::installIdeTestModules);
     auto thr = keel::Thread::spawn([&]() { (void)session.runBlocking(server_ch); });
     ASSERT_TRUE(thr.is_ok());
 
@@ -3642,7 +3643,7 @@ TEST(IdeSessionTest, LogSpaceM4DecimationPreservesSingleBinSpurs)
     keel::ipc::IpcChannel client = keel::move(pair.value().first);
     keel::ipc::IpcChannel server_ch = keel::move(pair.value().second);
 
-    IdeSession session;
+    IdeSession session(&numkit::test_support::installIdeTestModules);
     auto thr = keel::Thread::spawn([&]() { (void)session.runBlocking(server_ch); });
     ASSERT_TRUE(thr.is_ok());
 
@@ -3743,7 +3744,7 @@ TEST(IdeSessionTest, GraphicsStress1MScriptEndToEnd)
     keel::ipc::IpcChannel client = keel::move(pair.value().first);
     keel::ipc::IpcChannel server_ch = keel::move(pair.value().second);
 
-    IdeSession session;
+    IdeSession session(&numkit::test_support::installIdeTestModules);
     auto thr = keel::Thread::spawn([&]() { (void)session.runBlocking(server_ch); });
     ASSERT_TRUE(thr.is_ok());
 
@@ -3874,7 +3875,7 @@ TEST(IdeSessionTest, LinkedLinePrefetchAndGrid2DCacheInvalidation)
     keel::ipc::IpcChannel client = keel::move(pair.value().first);
     keel::ipc::IpcChannel server_ch = keel::move(pair.value().second);
 
-    IdeSession session;
+    IdeSession session(&numkit::test_support::installIdeTestModules);
     auto thr = keel::Thread::spawn([&]() { (void)session.runBlocking(server_ch); });
     ASSERT_TRUE(thr.is_ok());
 
@@ -4006,7 +4007,7 @@ TEST(IdeSessionTest, SingleThreadProcessFrameOutOfBandInterruptAndFigureAck)
     keel::ipc::IpcChannel client = keel::move(pair.value().first);
     keel::ipc::IpcChannel server = keel::move(pair.value().second);
 
-    IdeSession session;
+    IdeSession session(&numkit::test_support::installIdeTestModules);
     auto thr = keel::Thread::spawn([&]() {
         for (;;) {
             auto rx = server.recv();

@@ -1,3 +1,4 @@
+#include "test_engine.hpp"
 #include <numkit/ide/ide_session.hpp>
 
 #include <gtest/gtest.h>
@@ -60,7 +61,7 @@ TEST(IdeWorkerCppApiTest, FigureTextMultilineCellAndTexInterpreter)
     keel::ipc::IpcChannel client = keel::move(pair.value().first);
     keel::ipc::IpcChannel server = keel::move(pair.value().second);
 
-    numkit::ide::IdeSession session;
+    numkit::ide::IdeSession session(&numkit::test_support::installIdeTestModules);
     const auto rEval = session.engine().evalSafe(
         "f = figure('Visible', 'off');"
         "plot([0 1], [0 1]);"

@@ -21,7 +21,7 @@
 namespace numkit::ide {
 
 FigureHitTestResponse handleFigureHitTest(
-    StandardEngine& engine,
+    Engine& engine,
     const FigureHitTestRequest& req
 ) {
     FigureHitTestResponse resp;

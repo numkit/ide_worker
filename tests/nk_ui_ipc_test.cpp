@@ -1,3 +1,4 @@
+#include "test_engine.hpp"
 #include <gtest/gtest.h>
 
 #include <keel/ipc.h>
@@ -76,7 +77,7 @@ TEST(NkUiIpcTest, AnalyzerAppRemoteTreeEventsAndStop)
     keel::ipc::IpcChannel client = keel::move(pair.value().first);
     keel::ipc::IpcChannel server = keel::move(pair.value().second);
 
-    IdeSession session;
+    IdeSession session(&numkit::test_support::installIdeTestModules);
     auto thr = keel::Thread::spawn([&]() {
         keel::discard(session.runBlocking(server));
     }, "nk-ui-ipc-worker");
@@ -204,7 +205,7 @@ TEST(NkUiIpcTest, AnalyzerAppRunsUnderDebugStartReq)
     keel::ipc::IpcChannel client = keel::move(pair.value().first);
     keel::ipc::IpcChannel server = keel::move(pair.value().second);
 
-    IdeSession session;
+    IdeSession session(&numkit::test_support::installIdeTestModules);
     auto thr = keel::Thread::spawn([&]() {
         keel::discard(session.runBlocking(server));
     }, "nk-ui-dbg-worker");

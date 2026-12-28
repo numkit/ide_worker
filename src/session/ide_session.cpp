@@ -13,17 +13,28 @@
 #include <keel/process.h>
 #include <keel/sysinfo.h>
 #include <keel/time.h>
-#include <numkit/nk_lang/ui_host.hpp>
 #include <numkit/graphics/library.hpp>
+#include <numkit/hdf5.hpp>
+#include <numkit/io.hpp>
+#include <numkit/m_lang/lang.hpp>
+#include <numkit/nk_lang/lang.hpp>
+#include <numkit/nk_lang/ui_host.hpp>
 
 namespace numkit::ide {
 
-IdeSession::Impl::Impl()
+IdeSession::Impl::Impl(EngineInitFn initFn)
     : debugSession_(engine_)
     , lastSceneGen_(0u)
     , availCores_(keel::max<keel::u32>(1u, keel::sys_available_cpu_count()))
 {
+    m_lang::installLanguageRuntime(engine_);
+    nk_lang::install(engine_);
+    io::install(engine_);
+    hdf5::install(engine_);
     GraphicsLibrary::install(engine_);
+    if (initFn != nullptr) {
+        initFn(engine_);
+    }
     nkUiHost_ = keel::make_unique<NkUiWorkerHost>();
     numkit::nk_lang::setUiHost(engine_, nkUiHost_.get());
     lastSceneGen_ = currentSceneGeneration(engine_);
@@ -176,11 +187,11 @@ void IdeSession::Impl::pushCwdIfChanged(
     }
 }
 
-IdeSession::IdeSession() : impl_(keel::make_unique<Impl>()) {}
+IdeSession::IdeSession(EngineInitFn initFn) : impl_(keel::make_unique<Impl>(initFn)) {}
 IdeSession::~IdeSession() = default;
 
-StandardEngine& IdeSession::engine() noexcept { return impl_->engine_; }
-const StandardEngine& IdeSession::engine() const noexcept { return impl_->engine_; }
+Engine& IdeSession::engine() noexcept { return impl_->engine_; }
+const Engine& IdeSession::engine() const noexcept { return impl_->engine_; }
 
 void IdeSession::Impl::pushVfsDeltaIfEnabled(keel::ipc::IpcChannel& channel) {
     if (!vfsSyncEnabled_) {

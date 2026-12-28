@@ -110,7 +110,7 @@ void syncLinkedAutoLimitsAfterReset(
 } // namespace worker_detail
 
 FigureInteractResponse handleFigureInteract(
-    StandardEngine& engine,
+    Engine& engine,
     const FigureInteractRequest& req
 ) {
     FigureInteractResponse resp;
@@ -336,7 +336,7 @@ FigureInteractResponse handleFigureInteract(
 }
 
 FigureExportResponse handleFigureExport(
-    StandardEngine& engine,
+    Engine& engine,
     const FigureExportRequest& req
 ) {
     FigureExportResponse resp;
