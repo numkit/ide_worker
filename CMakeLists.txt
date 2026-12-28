@@ -33,6 +33,26 @@ foreach(_iw_dep engine m_lang nk_lang io hdf5 graphics)
     endif()
 endforeach()
 
+if(NOT TARGET numkit_nk_ui_core)
+    set(_iw_saved_ui_gk ${NUMKIT_NK_UI_WITH_GUIKIT})
+    set(_iw_saved_ui_aot ${NUMKIT_NK_UI_WITH_AOT})
+    set(NUMKIT_NK_UI_WITH_GUIKIT OFF CACHE BOOL "" FORCE)
+    set(NUMKIT_NK_UI_WITH_AOT OFF CACHE BOOL "" FORCE)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../nk_ui/CMakeLists.txt")
+        set(NUMKIT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../nk_ui" _deps/numkit_nk_ui EXCLUDE_FROM_ALL)
+    else()
+        FetchContent_Declare(
+            numkit_nk_ui
+            GIT_REPOSITORY https://github.com/numkit/nk_ui.git
+            GIT_TAG main
+        )
+        FetchContent_MakeAvailable(numkit_nk_ui)
+    endif()
+    set(NUMKIT_NK_UI_WITH_GUIKIT ${_iw_saved_ui_gk} CACHE BOOL "" FORCE)
+    set(NUMKIT_NK_UI_WITH_AOT ${_iw_saved_ui_aot} CACHE BOOL "" FORCE)
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../ide/include/numkit/ide/ide_protocol.hpp")
     set(_NUMKIT_IDE_PROTOCOL_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/../ide/include")
 elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../ide/include/numkit/ide/ide_protocol.hpp")
@@ -138,7 +158,7 @@ target_include_directories(numkit_ide_worker
 
 target_link_libraries(numkit_ide_worker
     PUBLIC numkit_engine numkit_graphics keel::ipc
-    PRIVATE numkit_m_lang numkit_nk_lang numkit_io numkit_hdf5 keel::imagefile
+    PRIVATE numkit_m_lang numkit_nk_lang numkit_nk_ui_core numkit_io numkit_hdf5 keel::imagefile
 )
 
 if(MSVC)
@@ -191,6 +211,7 @@ if(NUMKIT_IDE_WORKER_BUILD_TESTS AND NUMKIT_BUILD_TESTS)
         numkit_graphics
         numkit_m_lang
         numkit_nk_lang
+        numkit_nk_ui_core
         numkit_io
         numkit_hdf5
         numkit_math

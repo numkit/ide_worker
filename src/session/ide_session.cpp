@@ -18,7 +18,7 @@
 #include <numkit/io.hpp>
 #include <numkit/m_lang/lang.hpp>
 #include <numkit/nk_lang/lang.hpp>
-#include <numkit/nk_lang/ui_host.hpp>
+#include <numkit/nk_ui/ui_host.hpp>
 
 namespace numkit::ide {
 
@@ -36,7 +36,7 @@ IdeSession::Impl::Impl(EngineInitFn initFn)
         initFn(engine_);
     }
     nkUiHost_ = keel::make_unique<NkUiWorkerHost>();
-    numkit::nk_lang::setUiHost(engine_, nkUiHost_.get());
+    numkit::nk_ui::install(engine_, nkUiHost_.get());
     lastSceneGen_ = currentSceneGeneration(engine_);
     refreshResolverSnapshot();
     engine_.setDrawnowHook([this](sys::DrawnowMode mode, bool allow_cb) {
@@ -60,7 +60,7 @@ IdeSession::Impl::~Impl() {
     if (nkUiHost_) {
         nkUiHost_->requestCancel();
     }
-    numkit::nk_lang::setUiHost(engine_, nullptr);
+    numkit::nk_ui::setUiHost(engine_, nullptr);
     stopDebugIfActive();
 }
 
