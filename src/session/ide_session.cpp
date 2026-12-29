@@ -19,6 +19,7 @@
 #include <numkit/m_lang/lang.hpp>
 #include <numkit/nk_lang/lang.hpp>
 #include <numkit/nk_ui/ui_host.hpp>
+#include <numkit/pkg.hpp>
 
 namespace numkit::ide {
 
@@ -35,6 +36,7 @@ IdeSession::Impl::Impl(EngineInitFn initFn)
     if (initFn != nullptr) {
         initFn(engine_);
     }
+    lastSyncedPkgGen_ = pkg::PackageManager::mutationGeneration();
     nkUiHost_ = keel::make_unique<NkUiWorkerHost>();
     numkit::nk_ui::install(engine_, nkUiHost_.get());
     lastSceneGen_ = currentSceneGeneration(engine_);
@@ -197,8 +199,11 @@ void IdeSession::Impl::pushVfsDeltaIfEnabled(keel::ipc::IpcChannel& channel) {
     if (!vfsSyncEnabled_) {
         return;
     }
+    const keel::u64 cur_pkg_gen = pkg::PackageManager::mutationGeneration();
+    const bool include_packages = (cur_pkg_gen != lastSyncedPkgGen_);
+    lastSyncedPkgGen_ = cur_pkg_gen;
     keel::Array<keel::ipc::Frame> frames;
-    if (!vfsTracker_.captureDeltaFrames(IdeMsgType::VfsSyncEvt, 0u, frames)) {
+    if (!vfsTracker_.captureDeltaFrames(IdeMsgType::VfsSyncEvt, 0u, frames, include_packages)) {
         return;
     }
     for (keel::usize i = 0u; i < frames.size(); ++i) {
@@ -227,9 +232,10 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
     case IdeMsgType::VfsSyncReq: {
         if (!vfsSyncEnabled_) {
             vfsSyncEnabled_ = true;
-            vfsTracker_.seedBaselineFromDisk();
+            vfsTracker_.seedBaselineFromDisk(true);
         }
         const auto summary = vfsTracker_.applySyncFrame(req.bytes());
+        onVfsSyncedPackages(channel);
         if (summary.scripts_changed) {
             refreshResolverSnapshot();
         }
@@ -262,6 +268,14 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
         if (dec.is_ok() && nkUiHost_) {
             nkUiHost_->enqueueEvent(keel::move(dec.value()));
         }
+        return true;
+    }
+    case IdeMsgType::GetPackagesCatalogReq: {
+        handleGetPackagesCatalog(req, channel);
+        return true;
+    }
+    case IdeMsgType::PackageOpReq: {
+        handlePackageOp(req, channel);
         return true;
     }
     case IdeMsgType::EvalReq: {

@@ -226,6 +226,8 @@ struct IdeSession::Impl {
     mutable keel::Mutex resolverSnapMutex_{};
     SymbolResolverSnapshot resolverSnap_{};
     bool vfsSyncEnabled_ = false;
+    bool initialAutoloadRestored_ = false;
+    keel::u64 lastSyncedPkgGen_ = 0ULL;
     VfsSyncTracker vfsTracker_{};
     keel::UniquePtr<NkUiWorkerHost> nkUiHost_{};
 
@@ -268,6 +270,9 @@ struct IdeSession::Impl {
     void handleDebugStep(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel, bool preCancelled = false);
     void handleDebugSelectFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel);
     void handleOpenClientEndpoint(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel);
+    void onVfsSyncedPackages(keel::ipc::IpcChannel& channel);
+    void handleGetPackagesCatalog(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel);
+    void handlePackageOp(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel);
     void finishDebugTransition(
         keel::u32 req_id,
         ExecStatus status,
