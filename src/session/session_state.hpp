@@ -1,5 +1,6 @@
 #pragma once
 
+#include "workspace/datafile/datafile_inspector.hpp"
 #include "workspace/symbol_definition.hpp"
 #include <numkit/ide/ide_session.hpp>
 #include <numkit/ide/ide_vfs_sync.hpp>
@@ -229,6 +230,7 @@ struct IdeSession::Impl {
     bool initialAutoloadRestored_ = false;
     keel::u64 lastSyncedPkgGen_ = 0ULL;
     VfsSyncTracker vfsTracker_{};
+    DataFileInspector dataFileInspector_{};
     keel::UniquePtr<NkUiWorkerHost> nkUiHost_{};
 
     explicit Impl(EngineInitFn initFn = nullptr);

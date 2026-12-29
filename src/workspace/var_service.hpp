@@ -10,6 +10,8 @@
 
 namespace numkit::ide {
 
+class DataFileInspector;
+
 [[nodiscard]] keel::Array<keel::String> collectWorkspaceNames(Engine& engine);
 
 [[nodiscard]] const Value* findRootVariable(
@@ -68,6 +70,7 @@ void sendError(keel::u32 req_id, keel::i32 code, keel::StringRef msg, keel::ipc:
 void handleGetVarShape(
     Engine& engine,
     const DebugSession::Snapshot* debug_snap,
+    DataFileInspector& datafile_inspector,
     const keel::ipc::Frame& req,
     keel::ipc::IpcChannel& channel
 );
@@ -75,6 +78,7 @@ void handleGetVarShape(
 void handleGetVarStats(
     Engine& engine,
     const DebugSession::Snapshot* debug_snap,
+    DataFileInspector& datafile_inspector,
     const keel::ipc::Frame& req,
     keel::ipc::IpcChannel& channel
 );
@@ -82,6 +86,7 @@ void handleGetVarStats(
 void handleGetVarTile(
     Engine& engine,
     const DebugSession::Snapshot* debug_snap,
+    DataFileInspector& datafile_inspector,
     const keel::ipc::Frame& req,
     keel::ipc::IpcChannel& channel
 );
@@ -89,6 +94,7 @@ void handleGetVarTile(
 void handleInspectPath(
     Engine& engine,
     const DebugSession::Snapshot* debug_snap,
+    DataFileInspector& datafile_inspector,
     const keel::ipc::Frame& req,
     keel::ipc::IpcChannel& channel
 );

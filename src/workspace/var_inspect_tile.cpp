@@ -1,5 +1,5 @@
 #include "workspace/var_service.hpp"
-#include "workspace/hdf5_inspect_service.hpp"
+#include "workspace/datafile/datafile_inspector.hpp"
 
 #include "format/value_format.hpp"
 
@@ -11,6 +11,7 @@
 #include <keel/array.h>
 #include <numkit/m_lang/lexer.hpp>
 #include <numkit/m_lang/parser.hpp>
+#include <numkit/nk_lang/native_module.hpp>
 #include <numkit/nk_lang/resolver.hpp>
 #include <numkit/nk_lang/runtime.hpp>
 #include <numkit/value/error.hpp>
@@ -256,6 +257,7 @@ void populateVarTileFromValue(
 void handleGetVarTile(
     Engine& engine,
     const DebugSession::Snapshot* debug_snap,
+    DataFileInspector& datafile_inspector,
     const keel::ipc::Frame& req,
     keel::ipc::IpcChannel& channel
 ) {
@@ -265,13 +267,13 @@ void handleGetVarTile(
         return;
     }
     const VarTileRequest& treq = dec.value();
-    if (isHdf5InspectRoot(treq.root_name.as_ref())) {
-        handleHdf5GetVarTile(engine, treq, req.request_id, channel);
+    if (treq.root.isDataFile()) {
+        datafile_inspector.handleGetVarTile(engine, treq, req.request_id, channel);
         return;
     }
     keel::Array<Value> owners;
     keel::String err;
-    const Value* val = resolveValuePath(engine, debug_snap, treq.root_name.as_ref(), treq.path.as_ref(), owners, err);
+    const Value* val = resolveValuePath(engine, debug_snap, treq.root.target.as_ref(), treq.path.as_ref(), owners, err);
     if (!val) {
         sendError(req.request_id, keel::as<keel::i32>(keel::ErrorCode::NotFound), err.as_ref(), channel);
         return;
@@ -385,11 +387,13 @@ void populateInspectPathFromValue(
             if (want_stats) {
                 stats_budget -= n;
             }
-            resp.children.push_back(buildVarEntry(
+            WorkspaceVarEntry built = buildVarEntry(
                 lbl.as_ref(),
                 elem,
                 want_stats ? ireq.stats_scope : VarStatsScope::None
-            ));
+            );
+            built.step_kind = StepKind::CellElem;
+            resp.children.push_back(keel::move(built));
         }
     } else if (const TablePayload* tp = tablePayloadConst(*val)) {
         resp.node_kind = InspectNodeKind::Table;
@@ -465,6 +469,7 @@ void populateInspectPathFromValue(
 void handleInspectPath(
     Engine& engine,
     const DebugSession::Snapshot* debug_snap,
+    DataFileInspector& datafile_inspector,
     const keel::ipc::Frame& req,
     keel::ipc::IpcChannel& channel
 ) {
@@ -474,13 +479,13 @@ void handleInspectPath(
         return;
     }
     const InspectPathRequest& ireq = dec.value();
-    if (isHdf5InspectRoot(ireq.root_name.as_ref())) {
-        handleHdf5InspectPath(engine, ireq, req.request_id, channel);
+    if (ireq.root.isDataFile()) {
+        datafile_inspector.handleInspectPath(engine, ireq, req.request_id, channel);
         return;
     }
     keel::Array<Value> owners;
     keel::String err;
-    const Value* val = resolveValuePath(engine, debug_snap, ireq.root_name.as_ref(), ireq.path.as_ref(), owners, err);
+    const Value* val = resolveValuePath(engine, debug_snap, ireq.root.target.as_ref(), ireq.path.as_ref(), owners, err);
     if (!val) {
         sendError(req.request_id, keel::as<keel::i32>(keel::ErrorCode::NotFound), err.as_ref(), channel);
         return;
@@ -488,7 +493,7 @@ void handleInspectPath(
 
     InspectPathResponse resp;
     const keel::StringRef self_name = ireq.path.empty()
-        ? ireq.root_name.as_ref()
+        ? ireq.root.target.as_ref()
         : ireq.path.back().field_name.as_ref();
     populateInspectPathFromValue(*val, self_name, ireq, resp);
     auto f = encode_inspect_path_resp(req.request_id, resp);
@@ -560,6 +565,7 @@ void handleCheckSyntax(Engine& engine, const keel::ipc::Frame& req, keel::ipc::I
             nk_lang::ResolveOptions ro;
             ro.isEntryScript = true;
             ro.fs = &engine.fsContext();
+            ro.nativeModules = nk_lang::registeredNativeModules(engine);
             const keel::StringRef sf = creq.script_file.as_ref();
             if (keel::path_is_absolute(sf)
                 || sf.find('/') != keel::kInvalidIndex

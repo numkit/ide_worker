@@ -114,6 +114,52 @@ if(NOT TARGET keel::imagefile)
     FetchContent_MakeAvailable(keel_imagefile)
 endif()
 
+if(NOT TARGET keel::matfile)
+    find_package(keel_matfile QUIET CONFIG)
+    if(TARGET keel::keel_matfile AND NOT TARGET keel::matfile)
+        add_library(keel::matfile ALIAS keel::keel_matfile)
+    endif()
+endif()
+if(NOT TARGET keel::matfile)
+    if(NOT DEFINED FETCHCONTENT_SOURCE_DIR_KEEL_MATFILE)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../keelcpp/matfile/CMakeLists.txt")
+            set(FETCHCONTENT_SOURCE_DIR_KEEL_MATFILE "${CMAKE_CURRENT_SOURCE_DIR}/../../../keelcpp/matfile" CACHE PATH "")
+        elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../keelcpp/matfile/CMakeLists.txt")
+            set(FETCHCONTENT_SOURCE_DIR_KEEL_MATFILE "${CMAKE_CURRENT_SOURCE_DIR}/../../keelcpp/matfile" CACHE PATH "")
+        endif()
+    endif()
+    set(KEEL_MATFILE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        keel_matfile
+        GIT_REPOSITORY https://github.com/keelcpp/matfile.git
+        GIT_TAG        785c2a90e49e862d38d165e777c489186ca4b581
+    )
+    FetchContent_MakeAvailable(keel_matfile)
+endif()
+
+if(NOT TARGET keel::audiofile)
+    find_package(keel_audiofile QUIET CONFIG)
+    if(TARGET keel::keel_audiofile AND NOT TARGET keel::audiofile)
+        add_library(keel::audiofile ALIAS keel::keel_audiofile)
+    endif()
+endif()
+if(NOT TARGET keel::audiofile)
+    if(NOT DEFINED FETCHCONTENT_SOURCE_DIR_KEEL_AUDIOFILE)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../keelcpp/audiofile/CMakeLists.txt")
+            set(FETCHCONTENT_SOURCE_DIR_KEEL_AUDIOFILE "${CMAKE_CURRENT_SOURCE_DIR}/../../../keelcpp/audiofile" CACHE PATH "")
+        elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../keelcpp/audiofile/CMakeLists.txt")
+            set(FETCHCONTENT_SOURCE_DIR_KEEL_AUDIOFILE "${CMAKE_CURRENT_SOURCE_DIR}/../../keelcpp/audiofile" CACHE PATH "")
+        endif()
+    endif()
+    set(KEEL_AUDIOFILE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        keel_audiofile
+        GIT_REPOSITORY https://github.com/keelcpp/audiofile.git
+        GIT_TAG        main
+    )
+    FetchContent_MakeAvailable(keel_audiofile)
+endif()
+
 add_library(numkit_ide_worker STATIC
     src/session/ide_session.cpp
     src/session/nk_ui_worker_host.cpp
@@ -130,9 +176,11 @@ add_library(numkit_ide_worker STATIC
     src/workspace/symbol_definition.cpp
     src/workspace/symbol_genpath_snapshot.cpp
     src/workspace/symbol_static_paths.cpp
-    src/workspace/hdf5_inspect_cache.cpp
-    src/workspace/hdf5_inspect_service.cpp
-    src/workspace/hdf5_inspect_tile.cpp
+    src/workspace/datafile/datafile_inspector.cpp
+    src/workspace/datafile/mat_inspect_driver.cpp
+    src/workspace/datafile/hdf5_inspect_driver.cpp
+    src/workspace/datafile/hdf5_inspect_tile.cpp
+    src/workspace/datafile/audio_inspect_driver.cpp
     src/workspace/var_mutation.cpp
     src/workspace/var_inspect_tile.cpp
     src/figure/figure_decimate_1d.cpp
@@ -159,7 +207,7 @@ target_include_directories(numkit_ide_worker
 
 target_link_libraries(numkit_ide_worker
     PUBLIC numkit_engine numkit_graphics keel::ipc
-    PRIVATE numkit_m_lang numkit_nk_lang numkit_nk_ui_core numkit_io numkit_hdf5 numkit_pkg keel::imagefile
+    PRIVATE numkit_m_lang numkit_nk_lang numkit_nk_ui_core numkit_io numkit_hdf5 numkit_pkg keel::imagefile keel::matfile keel::audiofile
 )
 
 if(MSVC)

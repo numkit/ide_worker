@@ -278,6 +278,39 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
         handlePackageOp(req, channel);
         return true;
     }
+    case IdeMsgType::GetDataFormatsReq: {
+        const DataFormatsResponse resp = dataFileInspector_.supportedFormats();
+        auto f = encode_data_formats_resp(req.request_id, resp);
+        if (f.is_ok()) {
+            keel::discard(channel.send(f.value()));
+        }
+        return true;
+    }
+    case IdeMsgType::GetSignalWindowReq: {
+        auto dec = decode_get_signal_window_req(req.bytes());
+        if (dec.is_err()) {
+            sendError(req.request_id, keel::as<keel::i32>(dec.error().code), "Malformed GetSignalWindowReq", channel);
+            return true;
+        }
+        dataFileInspector_.handleGetSignalWindow(engine_, dec.value(), req.request_id, channel);
+        return true;
+    }
+    case IdeMsgType::ImportInspectedNodeReq: {
+        auto dec = decode_import_inspected_node_req(req.bytes());
+        if (dec.is_err()) {
+            sendError(req.request_id, keel::as<keel::i32>(dec.error().code), "Malformed ImportInspectedNodeReq", channel);
+            return true;
+        }
+        const ImportInspectedNodeResponse resp = dataFileInspector_.importNode(engine_, dec.value());
+        if (resp.ok && !resp.imported_vars.empty()) {
+            pushWorkspaceSnap(0u, channel, true);
+        }
+        auto f = encode_import_inspected_node_resp(req.request_id, resp);
+        if (f.is_ok()) {
+            keel::discard(channel.send(f.value()));
+        }
+        return true;
+    }
     case IdeMsgType::EvalReq: {
         handleEval(req, channel, false);
         return true;
@@ -323,19 +356,19 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
         return true;
     }
     case IdeMsgType::GetVarShapeReq: {
-        handleGetVarShape(engine_, debugSession_.isActive() ? &pausedSnap_ : nullptr, req, channel);
+        handleGetVarShape(engine_, debugSession_.isActive() ? &pausedSnap_ : nullptr, dataFileInspector_, req, channel);
         return true;
     }
     case IdeMsgType::GetVarStatsReq: {
-        handleGetVarStats(engine_, debugSession_.isActive() ? &pausedSnap_ : nullptr, req, channel);
+        handleGetVarStats(engine_, debugSession_.isActive() ? &pausedSnap_ : nullptr, dataFileInspector_, req, channel);
         return true;
     }
     case IdeMsgType::GetVarTileReq: {
-        handleGetVarTile(engine_, debugSession_.isActive() ? &pausedSnap_ : nullptr, req, channel);
+        handleGetVarTile(engine_, debugSession_.isActive() ? &pausedSnap_ : nullptr, dataFileInspector_, req, channel);
         return true;
     }
     case IdeMsgType::InspectPathReq: {
-        handleInspectPath(engine_, debugSession_.isActive() ? &pausedSnap_ : nullptr, req, channel);
+        handleInspectPath(engine_, debugSession_.isActive() ? &pausedSnap_ : nullptr, dataFileInspector_, req, channel);
         return true;
     }
     case IdeMsgType::MutateVarReq: {
@@ -347,9 +380,9 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
         const MutateVarRequest& mreq = dec.value();
         MutateVarResponse resp;
 
-        if (isHdf5InspectRoot(mreq.root_name.as_ref())) {
+        if (mreq.root.isDataFile()) {
             resp.ok = false;
-            resp.error_msg = keel::String::from("HDF5 files are read-only in the inspector");
+            resp.error_msg = keel::String::from("External data files are read-only in the inspector");
             auto f = encode_mutate_var_resp(req.request_id, resp);
             if (f.is_ok()) {
                 keel::discard(channel.send(f.value()));
@@ -357,31 +390,32 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
             return true;
         }
 
+        const keel::StringRef root_name = mreq.root.target.as_ref();
         if (mreq.kind == MutateKind::DeleteVar) {
-            if (!engine_.removeVariable(mreq.root_name.as_ref())) {
+            if (!engine_.removeVariable(root_name)) {
                 resp.ok = false;
-                resp.error_msg = keel::format("Variable '{}' not found", mreq.root_name);
+                resp.error_msg = keel::format("Variable '{}' not found", root_name);
             }
         } else if (mreq.kind == MutateKind::RenameVar || mreq.kind == MutateKind::DuplicateVar) {
-            const Value* src = engine_.getVariable(mreq.root_name.as_ref());
+            const Value* src = engine_.getVariable(root_name);
             if (!src || src->isDeleted() || src->isUnset()) {
                 resp.ok = false;
-                resp.error_msg = keel::format("Variable '{}' not found", mreq.root_name);
+                resp.error_msg = keel::format("Variable '{}' not found", root_name);
             } else if (!isValidIdentifier(mreq.new_name.as_ref())) {
                 resp.ok = false;
                 resp.error_msg = keel::String::from("Invalid variable identifier");
-            } else if (mreq.root_name != mreq.new_name) {
+            } else if (root_name != mreq.new_name.as_ref()) {
                 Value copy = *src;
                 engine_.setVariable(mreq.new_name.as_ref(), keel::move(copy));
                 if (mreq.kind == MutateKind::RenameVar) {
-                    keel::discard(engine_.removeVariable(mreq.root_name.as_ref()));
+                    keel::discard(engine_.removeVariable(root_name));
                 }
             }
         } else if (mreq.kind == MutateKind::SetCellExpr) {
             keel::Array<Value> owners;
             keel::String err;
             const DebugSession::Snapshot* snap_ptr = debugSession_.isActive() ? &pausedSnap_ : nullptr;
-            const Value* leaf = resolveValuePath(engine_, snap_ptr, mreq.root_name.as_ref(), mreq.path.as_ref(), owners, err);
+            const Value* leaf = resolveValuePath(engine_, snap_ptr, root_name, mreq.path.as_ref(), owners, err);
             if (!leaf) {
                 resp.ok = false;
                 resp.error_msg = keel::move(err);
@@ -407,10 +441,10 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
                 }
             }
         } else {
-            const Value* root = engine_.getVariable(mreq.root_name.as_ref());
+            const Value* root = engine_.getVariable(root_name);
             if (!root || root->isDeleted() || root->isUnset()) {
                 resp.ok = false;
-                resp.error_msg = keel::format("Variable '{}' not found", mreq.root_name);
+                resp.error_msg = keel::format("Variable '{}' not found", root_name);
             } else {
                 Value root_copy = *root;
                 keel::String err;
@@ -418,7 +452,7 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
                     resp.ok = false;
                     resp.error_msg = keel::move(err);
                 } else {
-                    engine_.setVariable(mreq.root_name.as_ref(), keel::move(root_copy));
+                    engine_.setVariable(root_name, keel::move(root_copy));
                 }
             }
         }

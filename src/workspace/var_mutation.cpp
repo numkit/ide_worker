@@ -1,5 +1,5 @@
 #include "workspace/var_service.hpp"
-#include "workspace/hdf5_inspect_service.hpp"
+#include "workspace/datafile/datafile_inspector.hpp"
 
 #include "format/value_format.hpp"
 
@@ -329,11 +329,11 @@ keel::String buildAssignStatement(
     const Value& leaf,
     keel::String& err_out
 ) {
-    if (!isValidIdentifier(req.root_name.as_ref())) {
+    if (!req.root.isWorkspaceVar() || !isValidIdentifier(req.root.target.as_ref())) {
         err_out = keel::String::from("Invalid root variable name");
         return {};
     }
-    keel::String lhs = req.root_name.clone();
+    keel::String lhs = req.root.target.clone();
     for (keel::usize i = 0u; i < req.path.size(); ++i) {
         const InspectStep& st = req.path[i];
         if (st.kind == StepKind::Field) {
@@ -416,6 +416,7 @@ void sendError(keel::u32 req_id, keel::i32 code, keel::StringRef msg, keel::ipc:
 void handleGetVarShape(
     Engine& engine,
     const DebugSession::Snapshot* debug_snap,
+    DataFileInspector& datafile_inspector,
     const keel::ipc::Frame& req,
     keel::ipc::IpcChannel& channel
 ) {
@@ -424,20 +425,20 @@ void handleGetVarShape(
         sendError(req.request_id, keel::as<keel::i32>(dec.error().code), "Malformed GetVarShapeReq", channel);
         return;
     }
-    if (isHdf5InspectRoot(dec.value().root_name.as_ref())) {
-        handleHdf5GetVarShape(engine, dec.value(), req.request_id, channel);
+    if (dec.value().root.isDataFile()) {
+        datafile_inspector.handleGetVarShape(engine, dec.value(), req.request_id, channel);
         return;
     }
     keel::Array<Value> owners;
     keel::String err;
-    const Value* val = resolveValuePath(engine, debug_snap, dec.value().root_name.as_ref(), dec.value().path.as_ref(), owners, err);
+    const Value* val = resolveValuePath(engine, debug_snap, dec.value().root.target.as_ref(), dec.value().path.as_ref(), owners, err);
     if (!val) {
         sendError(req.request_id, keel::as<keel::i32>(keel::ErrorCode::NotFound), err.as_ref(), channel);
         return;
     }
     VarShapeResponse resp;
     const keel::StringRef leaf_name = dec.value().path.empty()
-        ? dec.value().root_name.as_ref()
+        ? dec.value().root.target.as_ref()
         : dec.value().path.back().field_name.as_ref();
     resp.meta = buildVarEntry(leaf_name, *val, VarStatsScope::None);
     auto f = encode_var_shape_resp(req.request_id, resp);
@@ -449,6 +450,7 @@ void handleGetVarShape(
 void handleGetVarStats(
     Engine& engine,
     const DebugSession::Snapshot* debug_snap,
+    DataFileInspector& datafile_inspector,
     const keel::ipc::Frame& req,
     keel::ipc::IpcChannel& channel
 ) {
@@ -457,13 +459,13 @@ void handleGetVarStats(
         sendError(req.request_id, keel::as<keel::i32>(dec.error().code), "Malformed GetVarStatsReq", channel);
         return;
     }
-    if (isHdf5InspectRoot(dec.value().root_name.as_ref())) {
-        handleHdf5GetVarStats(engine, dec.value(), req.request_id, channel);
+    if (dec.value().root.isDataFile()) {
+        datafile_inspector.handleGetVarStats(engine, dec.value(), req.request_id, channel);
         return;
     }
     keel::Array<Value> owners;
     keel::String err;
-    const Value* val = resolveValuePath(engine, debug_snap, dec.value().root_name.as_ref(), dec.value().path.as_ref(), owners, err);
+    const Value* val = resolveValuePath(engine, debug_snap, dec.value().root.target.as_ref(), dec.value().path.as_ref(), owners, err);
     if (!val) {
         sendError(req.request_id, keel::as<keel::i32>(keel::ErrorCode::NotFound), err.as_ref(), channel);
         return;

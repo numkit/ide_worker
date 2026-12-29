@@ -61,6 +61,8 @@ namespace {
     case IdeMsgType::FigureExportReq:
     case IdeMsgType::OpenClientEndpointReq:
     case IdeMsgType::NkUiEventReq:
+    case IdeMsgType::GetDataFormatsReq:
+    case IdeMsgType::GetSignalWindowReq:
         return true;
     default:
         return false;
