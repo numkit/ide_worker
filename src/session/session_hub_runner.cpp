@@ -12,8 +12,49 @@
 #include <keel/process.h>
 #include <keel/time.h>
 #include <numkit/graphics/library.hpp>
+#include <numkit/m_lang/lang.hpp>
+#include <numkit/m_ui.hpp>
 
 namespace numkit::ide {
+
+namespace {
+
+bool tryCoalesceTailUiMotion(
+    keel::Ring<MultiClientHub::QueuedRequest>& queue,
+    const keel::ipc::Frame& incoming,
+    const ClientPeer* incoming_peer
+) {
+    if (queue.empty() || static_cast<IdeMsgType>(incoming.msg_type) != IdeMsgType::UiWidgetEventReq) {
+        return false;
+    }
+    MultiClientHub::QueuedRequest& back = queue.back();
+    if (back.peer.get() != incoming_peer ||
+        static_cast<IdeMsgType>(back.frame.msg_type) != IdeMsgType::UiWidgetEventReq) {
+        return false;
+    }
+    const auto inc_ev = decode_ui_widget_event_req(incoming.bytes());
+    if (inc_ev.is_err()) {
+        return false;
+    }
+    const auto kind = keel::from_underlying<m_ui::UiInteractionKind>(inc_ev.value().kind);
+    if (kind != m_ui::UiInteractionKind::FigureMouseMove &&
+        kind != m_ui::UiInteractionKind::ChangingScalar &&
+        kind != m_ui::UiInteractionKind::ChangingText) {
+        return false;
+    }
+    const auto prev_ev = decode_ui_widget_event_req(back.frame.bytes());
+    if (prev_ev.is_err()) {
+        return false;
+    }
+    if (prev_ev.value().kind == inc_ev.value().kind &&
+        prev_ev.value().fig_node_id == inc_ev.value().fig_node_id &&
+        prev_ev.value().node_id == inc_ev.value().node_id) {
+        return true;
+    }
+    return false;
+}
+
+} // namespace
 
 void IdeSession::Impl::handleOpenClientEndpoint(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel) {
     ClientEndpointResponse resp;
@@ -106,7 +147,11 @@ void IdeSession::Impl::handleOpenClientEndpoint(const keel::ipc::Frame& req, kee
                         if (hub->stopping) {
                             break;
                         }
-                        hub->queue.push_back(MultiClientHub::QueuedRequest{keel::move(frame), peer_ref, false});
+                        if (tryCoalesceTailUiMotion(hub->queue, frame, peer_ref.get())) {
+                            hub->queue.back().frame = keel::move(frame);
+                        } else {
+                            hub->queue.push_back(MultiClientHub::QueuedRequest{keel::move(frame), peer_ref, false});
+                        }
                         hub->queue_cv.notify_one();
                     }
                     peer_ref->done.store(true, keel::MemoryOrder::Release);
@@ -232,7 +277,11 @@ keel::i32 IdeSession::Impl::runBlocking(keel::ipc::IpcChannel& channel) {
             }
 
             keel::LockGuard<keel::Mutex> lock(hub.queue_mutex);
-            hub.queue.push_back(MultiClientHub::QueuedRequest{keel::move(frame), {}, false});
+            if (tryCoalesceTailUiMotion(hub.queue, frame, nullptr)) {
+                hub.queue.back().frame = keel::move(frame);
+            } else {
+                hub.queue.push_back(MultiClientHub::QueuedRequest{keel::move(frame), {}, false});
+            }
             hub.queue_cv.notify_one();
         }
     }, "numkit-ide-rx");
@@ -370,6 +419,47 @@ keel::i32 IdeSession::Impl::runBlocking(keel::ipc::IpcChannel& channel) {
                         settle.cpu_percent = 0.0f;
                         settle.ram_bytes = queryProcessRamBytes();
                         pushTelemetryToSubscribers(settle, nullptr);
+                    }
+                    continue;
+                }
+            }
+            if (hub.queue.empty() && !hub.stopping && m_lang::hasRunningTimers(engine_)) {
+                const bool woke = hub.queue_cv.wait_for_ms(lock, 4ULL, [&]() {
+                    return hub.stopping || !hub.queue.empty();
+                });
+                if (!woke && !hub.stopping && hub.queue.empty()) {
+                    const bool flush_side = pendingUiIdleSidePush_ &&
+                                            (keel::monotonic_ns() - lastUiHtmlEventNs_) >= 180000000ULL;
+                    if (flush_side) {
+                        pendingUiIdleSidePush_ = false;
+                    }
+                    lock.unlock();
+                    try {
+                        if (m_lang::pumpDueTimers(engine_)) {
+                            flushLiveFiguresOnDrawnow(sys::DrawnowMode::LimitRate, false);
+                        }
+                        if (flush_side) {
+                            pushWorkspaceSnap(0u, channel, true);
+                            pushVfsDeltaIfEnabled(channel);
+                        }
+                    } catch (...) {
+                        engine_.clearCancel();
+                    }
+                    continue;
+                }
+            }
+            if (hub.queue.empty() && !hub.stopping && pendingUiIdleSidePush_) {
+                const bool woke = hub.queue_cv.wait_for_ms(lock, 180ULL, [&]() {
+                    return hub.stopping || !hub.queue.empty();
+                });
+                if (!woke && !hub.stopping && hub.queue.empty()) {
+                    pendingUiIdleSidePush_ = false;
+                    lock.unlock();
+                    try {
+                        pushWorkspaceSnap(0u, channel, true);
+                        pushVfsDeltaIfEnabled(channel);
+                    } catch (...) {
+                        engine_.clearCancel();
                     }
                     continue;
                 }

@@ -5,6 +5,7 @@
 
 #include <keel/time.h>
 #include <numkit/graphics/graphics_scene.hpp>
+#include <numkit/m_lang/lang.hpp>
 
 namespace numkit::ide {
 
@@ -62,6 +63,7 @@ namespace {
     case IdeMsgType::OpenClientEndpointReq:
     case IdeMsgType::NkUiEventReq:
     case IdeMsgType::UiWidgetEventReq:
+    case IdeMsgType::HostFileDialogRespReq:
     case IdeMsgType::GetDataFormatsReq:
     case IdeMsgType::GetSignalWindowReq:
         return true;
@@ -71,7 +73,7 @@ namespace {
 }
 
 inline constexpr keel::u64 kFullDrawnowMinIntervalNs = 16000000ULL;      // ~62.5 Hz
-inline constexpr keel::u64 kLimitRateDrawnowMinIntervalNs = 50000000ULL; // 20 Hz
+inline constexpr keel::u64 kLimitRateDrawnowMinIntervalNs = 16000000ULL; // ~62.5 Hz (flow-controlled via kMaxUnackedPushFrames)
 inline constexpr keel::u64 kMaxUnackedPushFrames = 2u;
 
 } // namespace
@@ -431,6 +433,9 @@ void IdeSession::Impl::onIdleSliceDuringEval() {
         return;
     }
     drainLiveQueueDuringEval(*ch);
+    if (m_lang::pumpDueTimers(engine_)) {
+        flushLiveFiguresOnDrawnow(sys::DrawnowMode::LimitRate, false);
+    }
 }
 
 } // namespace numkit::ide

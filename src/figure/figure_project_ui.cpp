@@ -387,6 +387,16 @@ void projectUiFigureSubtree(
         return;
     }
     resp.is_ui_figure = true;
+    auto hasNonEmptyCb = [&](keel::StringRef prop) -> bool {
+        if (!scene.hasProperty(fig_id, prop)) return false;
+        const Value* pv = scene.peekExplicitProperty(fig_id, prop);
+        if (pv != nullptr) return !pv->isEmpty();
+        return !scene.getProperty(fig_id, prop, mr).isEmpty();
+    };
+    resp.has_window_mouse_callbacks =
+        hasNonEmptyCb("WindowButtonDownFcn") ||
+        hasNonEmptyCb("WindowButtonMotionFcn") ||
+        hasNonEmptyCb("WindowButtonUpFcn");
 
     keel::Array<gfx::NodeId> checked_tree_nodes;
 
@@ -415,7 +425,10 @@ void projectUiFigureSubtree(
             u.node_id = cid;
             u.parent_id = parent_id;
             u.kind = ui_kind;
-            u.visible = !scene.hasProperty(cid, "Visible") ||
+            const bool is_axes_slot =
+                (cls == gfx::ClassId::Axes || cls == gfx::ClassId::PolarAxes || cls == gfx::ClassId::HeatmapChart);
+            u.visible = is_axes_slot ||
+                        !scene.hasProperty(cid, "Visible") ||
                         !eqNoCase(propStr(scene, cid, "Visible", mr).as_ref(), "off");
             u.enabled = !scene.hasProperty(cid, "Enable") ||
                         !eqNoCase(propStr(scene, cid, "Enable", mr).as_ref(), "off");
@@ -439,6 +452,16 @@ void projectUiFigureSubtree(
             }
             if (scene.hasProperty(cid, "FontAngle")) {
                 u.font_italic = eqNoCase(propStr(scene, cid, "FontAngle", mr).as_ref(), "italic");
+            }
+            if (scene.hasProperty(cid, "FontName")) {
+                const keel::String fn = propStr(scene, cid, "FontName", mr);
+                const keel::StringRef fnr = fn.as_ref();
+                u.font_monospace =
+                    fnr.contains_ignore_ascii_case("mono") ||
+                    fnr.contains_ignore_ascii_case("consolas") ||
+                    fnr.contains_ignore_ascii_case("courier") ||
+                    fnr.contains_ignore_ascii_case("menlo") ||
+                    fnr.contains_ignore_ascii_case("fira");
             }
 
             if (cls == gfx::ClassId::UiLamp && scene.hasProperty(cid, "Color")) {
@@ -571,7 +594,24 @@ void projectUiFigureSubtree(
                 u.value_format = propStr(scene, cid, "ValueDisplayFormat", mr);
             }
             if (cls == gfx::ClassId::UiHtml && scene.hasProperty(cid, "HTMLSource")) {
-                u.text = propStr(scene, cid, "HTMLSource", mr);
+                const keel::String raw_html = propStr(scene, cid, "HTMLSource", mr);
+                u.text = raw_html.clone();
+                u.html_source = m_ui::resolveUiHtmlSource(engine, raw_html.as_ref());
+                if (scene.hasProperty(cid, "Data")) {
+                    const Value hdata = scene.getProperty(cid, "Data", mr);
+                    if (!hdata.isEmpty()) {
+                        u.html_data_json = m_ui::encodeUiHtmlJson(hdata, mr);
+                    }
+                }
+                const auto pending = m_ui::pendingHtmlEventsForNode(engine, cid, 0u);
+                u.html_events.reserve(pending.size());
+                for (keel::usize k = 0u; k < pending.size(); ++k) {
+                    WireUiHtmlEvent he;
+                    he.seq = pending[k].seq;
+                    he.name = pending[k].name.clone();
+                    he.data_json = pending[k].dataJson.clone();
+                    u.html_events.push_back(keel::move(he));
+                }
             }
 
             if (scene.hasProperty(cid, "Limits")) {

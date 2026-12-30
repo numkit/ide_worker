@@ -243,8 +243,8 @@ void IdeSession::Impl::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcCha
                 resolved_code, eff_dir, eff_file)) {
             eval_code = resolved_code.as_ref();
         }
-        debugScriptDir_ = eff_dir.clone();
-        debugScriptFile_ = eff_file.clone();
+        debugScriptDir_ = eff_dir.empty() ? keel::String{} : keel::path_normalize(eff_dir.as_ref());
+        debugScriptFile_ = eff_file.empty() ? keel::String{} : keel::path_normalize(eff_file.as_ref());
         if (!debugScriptDir_.empty() || !debugScriptFile_.empty()) {
             engine_.pushScriptOrigin("native", debugScriptDir_.as_ref(), debugScriptFile_.as_ref());
             debugOriginPushed_ = true;
@@ -337,7 +337,13 @@ void IdeSession::Impl::handleEval(const keel::ipc::Frame& req, keel::ipc::IpcCha
         );
 
         if (has_origin) {
-            engine_.pushScriptOrigin("native", ereq.script_dir.as_ref(), ereq.script_file.as_ref());
+            const keel::String norm_dir = ereq.script_dir.empty()
+                ? keel::String{}
+                : keel::path_normalize(ereq.script_dir.as_ref());
+            const keel::String norm_file = ereq.script_file.empty()
+                ? keel::String{}
+                : keel::path_normalize(ereq.script_file.as_ref());
+            engine_.pushScriptOrigin("native", norm_dir.as_ref(), norm_file.as_ref());
             io_hooks.pop_origin = true;
         }
 

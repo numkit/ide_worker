@@ -175,8 +175,8 @@ void IdeSession::Impl::handleDebugStart(const keel::ipc::Frame& req, keel::ipc::
     }
 
     stopDebugIfActive();
-    debugScriptDir_ = dreq.script_dir.clone();
-    debugScriptFile_ = dreq.script_file.clone();
+    debugScriptDir_ = dreq.script_dir.empty() ? keel::String{} : keel::path_normalize(dreq.script_dir.as_ref());
+    debugScriptFile_ = dreq.script_file.empty() ? keel::String{} : keel::path_normalize(dreq.script_file.as_ref());
     if (!debugScriptDir_.empty() || !debugScriptFile_.empty()) {
         engine_.pushScriptOrigin("native", debugScriptDir_.as_ref(), debugScriptFile_.as_ref());
         debugOriginPushed_ = true;

@@ -267,6 +267,14 @@ void projectHeatmapAxes(
     keel::Allocator* mr,
     WireAxesData& ax
 );
+bool tryProjectWire3dOrGroupChild(
+    const gfx::GraphicsScene& scene,
+    gfx::NodeId cid,
+    keel::u32 plot_w_px,
+    bool& auto_clim_set,
+    keel::Allocator* mr,
+    WireAxesData& dst
+);
 bool projectAxesChildSeries(
     const gfx::GraphicsScene& scene,
     gfx::NodeId cid,

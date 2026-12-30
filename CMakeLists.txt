@@ -187,6 +187,7 @@ add_library(numkit_ide_worker STATIC
     src/figure/figure_decimate_2d.cpp
     src/figure/figure_hit_test.cpp
     src/figure/figure_interact_export.cpp
+    src/figure/figure_project_3d.cpp
     src/figure/figure_project_axes.cpp
     src/figure/figure_project_scene.cpp
     src/figure/figure_project_series.cpp

@@ -69,6 +69,7 @@ IdeSession::Impl::Impl(EngineInitFn initFn)
                 }
             }
             drainLiveQueueDuringEval(*activeHub_->primary);
+            keel::discard(m_lang::pumpDueTimers(engine_));
         } else if (activeEvalChannel_ != nullptr && activeEvalChannel_->is_open()) {
             auto fr = activeEvalChannel_->recv();
             if (fr.is_ok()) {
@@ -79,6 +80,91 @@ IdeSession::Impl::Impl(EngineInitFn initFn)
         }
         flushLiveFiguresOnDrawnow(sys::DrawnowMode::Full, false);
         return !engine_.isCancelRequested();
+    });
+    m_ui::setOpenEditorHook(engine_, [this](Engine&, keel::StringRef file_path) -> bool {
+        if (file_path.empty()) {
+            return false;
+        }
+        keel::ipc::IpcChannel* ch = (activeHub_ != nullptr && activeHub_->primary != nullptr)
+            ? activeHub_->primary
+            : (activeEvalChannel_ != nullptr ? activeEvalChannel_ : activeUiChannel_);
+        if (ch == nullptr || !ch->is_open()) {
+            return false;
+        }
+        auto f = encode_open_editor_file_evt(file_path);
+        if (f.is_err()) {
+            return false;
+        }
+        return ch->send(f.value()).is_ok();
+    });
+    m_ui::setFileDialogHook(engine_, [this](Engine&, const m_ui::UiFileDialogRequest& req) -> m_ui::UiFileDialogResult {
+        m_ui::UiFileDialogResult out{};
+        keel::ipc::IpcChannel* ch = (activeUiChannel_ != nullptr && activeUiChannel_->is_open())
+            ? activeUiChannel_
+            : ((activeHub_ != nullptr && activeHub_->primary != nullptr)
+                ? activeHub_->primary
+                : activeEvalChannel_);
+        if (ch == nullptr || !ch->is_open()) {
+            return out;
+        }
+        const keel::u64 tok = nextFileDlgToken_++;
+        activeFileDlgToken_ = tok;
+        hasFileDlgResp_ = false;
+        activeFileDlgResp_ = {};
+
+        HostFileDialogEvent evt;
+        evt.dialog_token = tok;
+        evt.mode = keel::to_underlying(req.mode);
+        evt.multi_select = req.multiSelect;
+        evt.title = req.title.clone();
+        evt.default_path = req.defaultPath.clone();
+        evt.filter_labels.reserve(req.filters.size());
+        evt.filter_patterns.reserve(req.filters.size());
+        for (keel::usize i = 0u; i < req.filters.size(); ++i) {
+            evt.filter_labels.push_back(req.filters[i].label.clone());
+            evt.filter_patterns.push_back(req.filters[i].pattern.clone());
+        }
+        auto f = encode_host_file_dialog_evt(evt);
+        if (f.is_err() || ch->send(f.value()).is_err()) {
+            activeFileDlgToken_ = 0u;
+            return out;
+        }
+
+        while (!hasFileDlgResp_ && !engine_.isCancelRequested()) {
+            if (activeHub_ != nullptr && activeHub_->primary != nullptr) {
+                bool stopping = false;
+                {
+                    keel::UniqueLock<keel::Mutex> lock(activeHub_->queue_mutex);
+                    if (activeHub_->queue.empty() && !activeHub_->stopping) {
+                        keel::discard(activeHub_->queue_cv.wait_for_ms(lock, 16u));
+                    }
+                    stopping = activeHub_->stopping;
+                }
+                if (stopping) {
+                    break;
+                }
+                drainLiveQueueDuringEval(*activeHub_->primary);
+                keel::discard(m_lang::pumpDueTimers(engine_));
+                flushLiveFiguresOnDrawnow(sys::DrawnowMode::LimitRate, false);
+            } else if (ch->is_open()) {
+                auto fr = ch->recv();
+                if (fr.is_err()) {
+                    break;
+                }
+                keel::discard(processFrame(fr.value(), *ch));
+            } else {
+                break;
+            }
+        }
+
+        activeFileDlgToken_ = 0u;
+        if (hasFileDlgResp_) {
+            out.accepted = activeFileDlgResp_.accepted;
+            out.filterIndex1 = activeFileDlgResp_.filter_index1;
+            out.paths = keel::move(activeFileDlgResp_.paths);
+            hasFileDlgResp_ = false;
+        }
+        return out;
     });
 }
 
@@ -294,6 +380,14 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
         }
         return true;
     }
+    case IdeMsgType::HostFileDialogRespReq: {
+        auto dec = decode_host_file_dialog_resp_req(req.bytes());
+        if (dec.is_ok() && activeFileDlgToken_ != 0u && dec.value().dialog_token == activeFileDlgToken_) {
+            activeFileDlgResp_ = keel::move(dec.value());
+            hasFileDlgResp_ = true;
+        }
+        return true;
+    }
     case IdeMsgType::UiWidgetEventReq: {
         auto dec = decode_ui_widget_event_req(req.bytes());
         if (dec.is_err()) {
@@ -312,14 +406,38 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
         ev.scalarVal = wev.scalar_val;
         ev.scalarVal2 = wev.scalar_val2;
         ev.textVal = wev.text_val.clone();
+        ev.jsonVal = wev.json_val.clone();
         ev.multiIndices.reserve(wev.multi_indices1.size());
         for (keel::usize i = 0u; i < wev.multi_indices1.size(); ++i) {
             ev.multiIndices.push_back(wev.multi_indices1[i]);
         }
 
+        struct ScopedUiChannel {
+            keel::ipc::IpcChannel*& slot;
+            keel::ipc::IpcChannel* prev;
+            ScopedUiChannel(keel::ipc::IpcChannel*& s, keel::ipc::IpcChannel* cur) noexcept : slot(s), prev(s) {
+                slot = cur;
+            }
+            ~ScopedUiChannel() noexcept { slot = prev; }
+        } ui_ch_guard(activeUiChannel_, &channel);
         const bool is_idle = !evalRunning_.load(keel::MemoryOrder::Acquire);
-        const auto prev_paths = snapshotEngineSearchPath();
-        const keel::String prev_cwd = engine_.cwd().clone();
+        const bool is_html_ev = (ev.kind == m_ui::UiInteractionKind::HtmlEvent ||
+                                 ev.kind == m_ui::UiInteractionKind::HtmlDataChanged);
+        bool is_rapid_html_stream = false;
+        if (is_html_ev) {
+            const keel::u64 now_ns = keel::monotonic_ns();
+            if (lastUiHtmlEventNs_ != 0u && (now_ns - lastUiHtmlEventNs_) < 180000000ULL) {
+                is_rapid_html_stream = true;
+            }
+            lastUiHtmlEventNs_ = now_ns;
+        }
+        const bool is_motion = (ev.kind == m_ui::UiInteractionKind::FigureMouseMove ||
+                                ev.kind == m_ui::UiInteractionKind::ChangingScalar ||
+                                ev.kind == m_ui::UiInteractionKind::ChangingText ||
+                                is_rapid_html_stream);
+        const keel::u64 gen_before = currentSceneGeneration(engine_);
+        const auto prev_paths = is_motion ? keel::Array<keel::String>{} : snapshotEngineSearchPath();
+        const keel::String prev_cwd = is_motion ? keel::String{} : engine_.cwd().clone();
         try {
             if (is_idle) {
                 worker_detail::ScopedEngineIoHooks io_hooks(
@@ -352,12 +470,17 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
         } catch (...) {
         }
 
-        pushWatchedFigureViews(channel, false);
-        if (is_idle) {
+        if (currentSceneGeneration(engine_) != gen_before) {
+            pushWatchedFigureViews(channel, is_motion && (activeHub_ != nullptr));
+        }
+        if (is_idle && !is_motion) {
+            pendingUiIdleSidePush_ = false;
             pushWorkspaceSnap(0u, channel, true);
             pushVfsDeltaIfEnabled(channel);
             pushCwdIfChanged(prev_cwd.as_ref(), channel);
             pushSearchPathIfChanged(prev_paths.as_ref(), channel);
+        } else if (is_idle && is_rapid_html_stream) {
+            pendingUiIdleSidePush_ = true;
         }
         return true;
     }

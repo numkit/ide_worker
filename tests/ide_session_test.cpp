@@ -27,6 +27,7 @@ struct CollectedMessages {
     keel::Optional<SearchPathResponse> search_path;
     keel::Optional<CwdResponse> cwd;
     keel::Array<EngineTelemetryEvent> telemetries;
+    keel::Array<OpenEditorFileEvent> opened_files;
 };
 
 CollectedMessages waitForResponse(
@@ -94,6 +95,16 @@ CollectedMessages waitForResponse(
             EXPECT_TRUE(tel.is_ok());
             if (!tel.is_ok()) return out;
             out.telemetries.push_back(tel.value());
+            continue;
+        }
+        if (mt == IdeMsgType::OpenEditorFileEvt && frame.request_id == 0u) {
+            auto oe = decode_open_editor_file_evt(frame.bytes());
+            EXPECT_TRUE(oe.is_ok());
+            if (!oe.is_ok()) return out;
+            out.opened_files.push_back(keel::move(oe.value()));
+            continue;
+        }
+        if (mt == IdeMsgType::FigureViewResp && frame.request_id == 0u) {
             continue;
         }
         if (frame.request_id == expected_req_id) {
@@ -4502,4 +4513,263 @@ TEST(IdeSessionTest, UiFigureProjectionAndLiveWidgetEvents)
     ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::ShutdownReq), req_id).is_ok());
     (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
     thr.value().join();
+}
+
+TEST(IdeSessionTest, UiHtmlEventsPerspectiveGouraudEditorAndFileDialogHooks)
+{
+    auto tmp_base = keel::fs_temp_dir();
+    ASSERT_TRUE(tmp_base.is_ok());
+    const keel::String dir = keel::path_normalize(keel::path_join(
+        tmp_base.value().as_ref(),
+        keel::format("nk_uihtml_ipc_{}", keel::monotonic_ns()).as_ref()
+    ));
+    ASSERT_TRUE(keel::fs_create_dirs(dir.as_ref()).is_ok());
+
+    const keel::String html_file = keel::path_normalize(keel::path_join(dir.as_ref(), "panel.html"));
+    ASSERT_TRUE(keel::fs_write_text(html_file.as_ref(), "<!doctype html><html><body>Panel</body></html>").is_ok());
+    const keel::String edit_file = keel::path_normalize(keel::path_join(dir.as_ref(), "tree_hook.m"));
+    ASSERT_TRUE(keel::fs_write_text(edit_file.as_ref(), "function y = tree_hook(x)\ny = x + 1;\nend\n").is_ok());
+
+    keel::ipc::ChannelOptions opts{};
+    opts.magic = kIdeMagic;
+    auto pair = keel::ipc::IpcChannel::create_pair(opts);
+    ASSERT_TRUE(pair.is_ok());
+    auto [client, server] = keel::move(pair.value());
+
+    IdeSession session(&numkit::test_support::installIdeTestModules);
+    auto thr = keel::Thread::spawn([&]() {
+        (void)session.runBlocking(server);
+    }, "ide-uihtml-hooks-worker");
+    ASSERT_TRUE(thr.is_ok());
+
+    keel::u32 req_id = 1u;
+    ASSERT_TRUE(client.send(encode_set_cwd_req(req_id, dir.as_ref()).value()).is_ok());
+    (void)waitForResponse(client, req_id++, IdeMsgType::CwdResp);
+
+    // 1. uihtml (HTMLSource resolution, Data, sendEventToHTMLSource), 3D Projection='perspective' + FaceLighting='gouraud',
+    //    and WindowButton*Fcn + CurrentPoint callbacks
+    {
+        EvalRequest ereq;
+        ereq.code = keel::String::from(
+            "last_ev_name = ''; last_ev_val = 0; last_data_tag = ''; drag_pts = [];\n"
+            "fig = uifigure(Name='Html3DApp', Position=[40 40 900 540], "
+            "    WindowButtonDownFcn=@(s,e) evalin('base', 'drag_pts(end+1,:) = fig.CurrentPoint;'), "
+            "    WindowButtonMotionFcn=@(s,e) evalin('base', 'drag_pts(end+1,:) = fig.CurrentPoint;'), "
+            "    WindowButtonUpFcn=@(s,e) evalin('base', 'drag_pts(end+1,:) = fig.CurrentPoint;'));\n"
+            "gl = uigridlayout(fig, [1 2], ColumnWidth={280, '1x'});\n"
+            "h = uihtml(gl, HTMLSource='panel.html', Data=struct('gain', 3), "
+            "    HTMLEventReceivedFcn=@(s,e) evalin('base', "
+            "        sprintf('last_ev_name = ''%s''; last_ev_val = %g;', e.HTMLEventName, e.HTMLEventData.v)), "
+            "    DataChangedFcn=@(s,e) evalin('base', sprintf('last_data_tag = ''%s'';', s.Data.tag)));\n"
+            "sendEventToHTMLSource(h, 'SyncState', struct('step', 7));\n"
+            "ax = uiaxes(gl);\n"
+            "ax.Projection = 'perspective';\n"
+            "[X, Y, Z] = sphere(20);\n"
+            "surface(ax, X, Y, Z, 'FaceColor', [0.2 0.6 0.3], 'EdgeColor', 'none', 'FaceLighting', 'gouraud');\n"
+            "light(ax, 'Position', [1 1 2]);\n"
+            "view(ax, 3);\n"
+        );
+        const keel::u32 eval_id = req_id++;
+        ASSERT_TRUE(client.send(encode_eval_req(eval_id, ereq).value()).is_ok());
+        auto emsg = waitForResponse(client, eval_id, IdeMsgType::EvalResp, 8000ULL);
+        auto er = decode_eval_resp(emsg.reply.bytes());
+        ASSERT_TRUE(er.is_ok());
+        ASSERT_TRUE(er.value().ok) << er.value().error_msg.c_str();
+        ASSERT_TRUE(emsg.figure_list.has_value());
+        ASSERT_EQ(emsg.figure_list->figures.size(), 1u);
+        const keel::i32 fig_id = emsg.figure_list->figures[0u].node_id;
+
+        FigureViewRequest vreq;
+        vreq.fig_node_id = fig_id;
+        vreq.viewport_w_px = 900u;
+        vreq.viewport_h_px = 540u;
+        const keel::u32 vid = req_id++;
+        ASSERT_TRUE(client.send(encode_figure_view_req(vid, vreq).value()).is_ok());
+        auto vmsg = waitForResponse(client, vid, IdeMsgType::FigureViewResp, 8000ULL);
+        auto fv = decode_figure_view_resp(vmsg.reply.bytes());
+        ASSERT_TRUE(fv.is_ok());
+        EXPECT_TRUE(fv.value().is_ui_figure);
+        EXPECT_TRUE(fv.value().has_window_mouse_callbacks);
+        ASSERT_EQ(fv.value().axes.size(), 1u);
+        EXPECT_TRUE(fv.value().axes[0u].perspective);
+        ASSERT_FALSE(fv.value().axes[0u].series.empty());
+        EXPECT_TRUE(fv.value().axes[0u].series[0u].face_lighting_gouraud);
+
+        keel::i32 html_node_id = -1;
+        for (keel::usize i = 0u; i < fv.value().ui_nodes.size(); ++i) {
+            const WireUiNodeData& un = fv.value().ui_nodes[i];
+            if (un.kind == 25u) {
+                html_node_id = un.node_id;
+                EXPECT_TRUE(keel::fs_same_file(un.html_source.as_ref(), html_file.as_ref()));
+                EXPECT_NE(un.html_data_json.as_ref().find("\"gain\":3"), keel::kInvalidIndex);
+                ASSERT_EQ(un.html_events.size(), 1u);
+                EXPECT_EQ(un.html_events[0u].name, "SyncState");
+                EXPECT_NE(un.html_events[0u].data_json.as_ref().find("\"step\":7"), keel::kInvalidIndex);
+            }
+        }
+        ASSERT_GT(html_node_id, 0);
+
+        // Dispatch HtmlEvent (kind=20), HtmlDataChanged (kind=21), and FigureMouseDown/Move/Up (kind=22..24)
+        WireUiWidgetEvent ev_html;
+        ev_html.kind = 20u;
+        ev_html.fig_node_id = fig_id;
+        ev_html.node_id = html_node_id;
+        ev_html.text_val = keel::String::from("SetTier");
+        ev_html.json_val = keel::String::from("{\"v\":42}");
+        ASSERT_TRUE(client.send(encode_ui_widget_event_req(req_id++, ev_html).value()).is_ok());
+
+        WireUiWidgetEvent ev_data;
+        ev_data.kind = 21u;
+        ev_data.fig_node_id = fig_id;
+        ev_data.node_id = html_node_id;
+        ev_data.json_val = keel::String::from("{\"tag\":\"updated\"}");
+        ASSERT_TRUE(client.send(encode_ui_widget_event_req(req_id++, ev_data).value()).is_ok());
+
+        for (keel::u8 mk = 22u; mk <= 24u; ++mk) {
+            WireUiWidgetEvent mev;
+            mev.kind = mk;
+            mev.fig_node_id = fig_id;
+            mev.node_id = fig_id;
+            mev.scalar_val = 420.0 + keel::as<keel::f64>(mk);
+            mev.scalar_val2 = 250.0;
+            ASSERT_TRUE(client.send(encode_ui_widget_event_req(req_id++, mev).value()).is_ok());
+        }
+
+        EvalRequest chk;
+        chk.code = keel::String::from(
+            "ok_all = strcmp(last_ev_name, 'SetTier') && (last_ev_val == 42) && "
+            "strcmp(last_data_tag, 'updated') && isequal(size(drag_pts), [3 2]) && (drag_pts(1,1) == 442);"
+        );
+        chk.emit_workspace_snap = true;
+        const keel::u32 chk_id = req_id++;
+        ASSERT_TRUE(client.send(encode_eval_req(chk_id, chk).value()).is_ok());
+        auto cmsg = waitForResponse(client, chk_id, IdeMsgType::EvalResp, 5000ULL);
+        ASSERT_TRUE(decode_eval_resp(cmsg.reply.bytes()).value().ok);
+        ASSERT_TRUE(cmsg.workspace.has_value());
+        const auto* okv = findVar(*cmsg.workspace, "ok_all");
+        ASSERT_NE(okv, nullptr);
+        EXPECT_EQ(okv->preview, "true");
+    }
+
+    // 2. edit('tree_hook.m') pushes OpenEditorFileEvt with the resolved file path
+    {
+        EvalRequest ed_req;
+        ed_req.code = keel::String::from("edit('tree_hook.m');");
+        const keel::u32 ed_id = req_id++;
+        ASSERT_TRUE(client.send(encode_eval_req(ed_id, ed_req).value()).is_ok());
+        auto ed_msg = waitForResponse(client, ed_id, IdeMsgType::EvalResp, 5000ULL);
+        ASSERT_TRUE(decode_eval_resp(ed_msg.reply.bytes()).value().ok);
+        ASSERT_EQ(ed_msg.opened_files.size(), 1u);
+        EXPECT_TRUE(keel::fs_same_file(ed_msg.opened_files[0u].file_path.as_ref(), edit_file.as_ref()));
+    }
+
+    // 3. uiputfile emits HostFileDialogEvt mid-eval and resumes upon HostFileDialogRespReq
+    {
+        EvalRequest dlg_req;
+        dlg_req.code = keel::String::from("[chosen_f, chosen_p, chosen_idx] = uiputfile('*.png', 'Export PNG', 'tree.png');");
+        dlg_req.emit_workspace_snap = true;
+        const keel::u32 dlg_eval_id = req_id++;
+        ASSERT_TRUE(client.send(encode_eval_req(dlg_eval_id, dlg_req).value()).is_ok());
+
+        const keel::String chosen_full = keel::path_normalize(keel::path_join(dir.as_ref(), "picked_tree.png"));
+        bool answered_dlg = false;
+        bool got_eval_done = false;
+        keel::Optional<WorkspaceSnapResponse> snap;
+        const keel::u64 deadline_ns = keel::monotonic_ns() + 8000ULL * 1000000ULL;
+        while (!got_eval_done && keel::monotonic_ns() < deadline_ns) {
+            auto rx = client.recv_timeout(2000ULL);
+            ASSERT_TRUE(rx.is_ok());
+            const IdeMsgType mt = static_cast<IdeMsgType>(rx.value().msg_type);
+            if (mt == IdeMsgType::HostFileDialogEvt) {
+                auto devt = decode_host_file_dialog_evt(rx.value().bytes());
+                ASSERT_TRUE(devt.is_ok());
+                EXPECT_EQ(devt.value().mode, 1u);
+                EXPECT_EQ(devt.value().title, "Export PNG");
+                HostFileDialogResponse dresp;
+                dresp.dialog_token = devt.value().dialog_token;
+                dresp.accepted = true;
+                dresp.filter_index1 = 1;
+                dresp.paths.push_back(chosen_full.clone());
+                ASSERT_TRUE(client.send(encode_host_file_dialog_resp_req(req_id++, dresp).value()).is_ok());
+                answered_dlg = true;
+            } else if (mt == IdeMsgType::WorkspaceSnapResp && rx.value().request_id == 0u) {
+                auto ws = decode_workspace_snap(rx.value().bytes());
+                ASSERT_TRUE(ws.is_ok());
+                snap = keel::move(ws.value());
+            } else if (mt == IdeMsgType::EvalResp && rx.value().request_id == dlg_eval_id) {
+                auto er = decode_eval_resp(rx.value().bytes());
+                ASSERT_TRUE(er.is_ok());
+                EXPECT_TRUE(er.value().ok) << er.value().error_msg.c_str();
+                got_eval_done = true;
+            }
+        }
+        EXPECT_TRUE(answered_dlg);
+        EXPECT_TRUE(got_eval_done);
+        ASSERT_TRUE(snap.has_value());
+        const auto* fv_var = findVar(*snap, "chosen_f");
+        ASSERT_NE(fv_var, nullptr);
+        EXPECT_NE(fv_var->preview.as_ref().find("picked_tree.png"), keel::kInvalidIndex);
+    }
+
+    // 4. Running a function file directly via EvalReq (with backslash paths) then clearing & resolving via `which`
+    {
+        const keel::String my_tree_file = keel::path_normalize(keel::path_join(dir.as_ref(), "myTreeSim.m"));
+        const keel::String zmas_file = keel::path_normalize(keel::path_join(dir.as_ref(), "zmasSim.m"));
+        const char* my_tree_src =
+            "function y = myTreeSim(p)\n"
+            "y = p.Height * 10;\n"
+            "end\n";
+        const char* zmas_src =
+            "appDir = fileparts(mfilename('fullpath'));\n"
+            "workFile = fullfile(appDir, 'myTreeSim.m');\n"
+            "clear('myTreeSim');\n"
+            "found = which('myTreeSim');\n"
+            "path_match_ok = strcmpi(found, workFile);\n"
+            "tree_val = myTreeSim(struct('Height', 5.5));\n";
+        ASSERT_TRUE(keel::fs_write_text(my_tree_file.as_ref(), my_tree_src).is_ok());
+        ASSERT_TRUE(keel::fs_write_text(zmas_file.as_ref(), zmas_src).is_ok());
+
+        auto toBackslash = [](keel::StringRef s) -> keel::String {
+            keel::String out;
+            out.reserve(s.size());
+            for (keel::usize i = 0u; i < s.size(); ++i) {
+                out.push_back(s[i] == '/' ? '\\' : s[i]);
+            }
+            return out;
+        };
+
+        // Simulate user pressing Run on myTreeSim.m first (fails at runtime on `p.Height`, registers userFunc)
+        EvalRequest run_fn_req;
+        run_fn_req.code = keel::String::from(my_tree_src);
+        run_fn_req.script_dir = toBackslash(dir.as_ref());
+        run_fn_req.script_file = toBackslash(my_tree_file.as_ref());
+        const keel::u32 r1_id = req_id++;
+        ASSERT_TRUE(client.send(encode_eval_req(r1_id, run_fn_req).value()).is_ok());
+        (void)waitForResponse(client, r1_id, IdeMsgType::EvalResp, 5000ULL);
+
+        // Now run zmasSim.m with backslash script_dir/script_file -> clear + which + strcmpi must succeed!
+        EvalRequest run_app_req;
+        run_app_req.code = keel::String::from(zmas_src);
+        run_app_req.script_dir = toBackslash(dir.as_ref());
+        run_app_req.script_file = toBackslash(zmas_file.as_ref());
+        run_app_req.emit_workspace_snap = true;
+        const keel::u32 r2_id = req_id++;
+        ASSERT_TRUE(client.send(encode_eval_req(r2_id, run_app_req).value()).is_ok());
+        auto r2_msg = waitForResponse(client, r2_id, IdeMsgType::EvalResp, 5000ULL);
+        auto r2_er = decode_eval_resp(r2_msg.reply.bytes());
+        ASSERT_TRUE(r2_er.is_ok());
+        EXPECT_TRUE(r2_er.value().ok) << r2_er.value().error_msg.c_str();
+        ASSERT_TRUE(r2_msg.workspace.has_value());
+        const auto* ok_var = findVar(*r2_msg.workspace, "path_match_ok");
+        ASSERT_NE(ok_var, nullptr);
+        EXPECT_EQ(ok_var->preview, "true");
+        const auto* val_var = findVar(*r2_msg.workspace, "tree_val");
+        ASSERT_NE(val_var, nullptr);
+        EXPECT_EQ(val_var->preview, "55");
+    }
+
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::ShutdownReq), req_id).is_ok());
+    (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
+    thr.value().join();
+    keel::discard(keel::fs_remove_all(dir.as_ref()));
 }

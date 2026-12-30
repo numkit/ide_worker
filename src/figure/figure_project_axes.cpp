@@ -261,6 +261,16 @@ void projectStandardAxes(
             if (keel::is_finite(rot)) dst.y_tick_rot = keel::as<keel::f32>(rot);
         }
 
+        if (scene.hasProperty(ax_id, "Clipping")) {
+            dst.clip_3d = !eqNoCase(propStr(scene, ax_id, "Clipping", mr).as_ref(), "off");
+        }
+        if (scene.hasProperty(ax_id, "Projection")) {
+            dst.perspective = eqNoCase(propStr(scene, ax_id, "Projection", mr).as_ref(), "perspective");
+        }
+        if (scene.hasProperty(ax_id, "CameraViewAngle")) {
+            const keel::f64 va = propScalar(scene, ax_id, "CameraViewAngle", mr, 6.6086);
+            if (keel::is_finite(va) && va > 0.0 && va < 180.0) dst.cam_va = va;
+        }
         if (scene.hasProperty(ax_id, "View")) {
             const Value vv = scene.getProperty(ax_id, "View", mr);
             if (vv.isNumeric() && vv.numel() >= 2u) {
@@ -270,7 +280,28 @@ void projectStandardAxes(
                 dst.view_el = vvv[1u];
             }
         }
-        dst.is_3d = !(keel::abs(dst.view_az) < 1e-6 && keel::abs(dst.view_el - 90.0) < 1e-6);
+        const bool manual_cpos = scene.hasProperty(ax_id, "CameraPositionMode") &&
+                                 eqNoCase(propStr(scene, ax_id, "CameraPositionMode", mr).as_ref(), "manual");
+        const bool manual_ctgt = scene.hasProperty(ax_id, "CameraTargetMode") &&
+                                 eqNoCase(propStr(scene, ax_id, "CameraTargetMode", mr).as_ref(), "manual");
+        const bool manual_cup = scene.hasProperty(ax_id, "CameraUpVectorMode") &&
+                                eqNoCase(propStr(scene, ax_id, "CameraUpVectorMode", mr).as_ref(), "manual");
+        if (manual_cpos || manual_ctgt || manual_cup) {
+            dst.has_explicit_camera = true;
+            auto readCamVec3 = [&](keel::StringRef prop, keel::f64 out_v[3]) {
+                if (!scene.hasProperty(ax_id, prop)) return;
+                const Value v = scene.getProperty(ax_id, prop, mr);
+                if (v.isNumeric() && v.numel() >= 3u) {
+                    keel::ArenaTemp scratch = keel::get_scratch(mr);
+                    const auto dv = coerce::viewDouble(v, scratch);
+                    out_v[0] = dv[0u]; out_v[1] = dv[1u]; out_v[2] = dv[2u];
+                }
+            };
+            readCamVec3("CameraPosition", dst.cam_pos);
+            readCamVec3("CameraTarget", dst.cam_target);
+            readCamVec3("CameraUpVector", dst.cam_up);
+        }
+        dst.is_3d = dst.has_explicit_camera || !(keel::abs(dst.view_az) < 1e-6 && keel::abs(dst.view_el - 90.0) < 1e-6);
     }
 
     const AxesUiMeta ax_meta = queryAxesUiMeta(scene, ax_id);
@@ -309,7 +340,7 @@ void projectStandardAxes(
         if (ov->has_view) {
             dst.view_az = ov->view_az;
             dst.view_el = ov->view_el;
-            dst.is_3d = !(keel::abs(dst.view_az) < 1e-6 && keel::abs(dst.view_el - 90.0) < 1e-6);
+            dst.is_3d = dst.has_explicit_camera || !(keel::abs(dst.view_az) < 1e-6 && keel::abs(dst.view_el - 90.0) < 1e-6);
         }
     }
     keel::unused(plot_h_px);
@@ -355,6 +386,9 @@ void projectStandardAxes(
     for (keel::usize i = 0u; i < ax_children.size(); ++i) {
         const gfx::NodeId cid = ax_children[i];
         if (!scene.hasNode(cid)) continue;
+        if (tryProjectWire3dOrGroupChild(scene, cid, plot_w_px, auto_clim_set, mr, dst)) {
+            continue;
+        }
         const gfx::ClassId ch_cls = scene.classOf(cid);
 
         WireSeriesData ds;

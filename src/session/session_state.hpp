@@ -217,12 +217,19 @@ struct IdeSession::Impl {
     keel::u64 lastPushedRaiseSerial_ = 0u;
     keel::Array<LiveFigureWatch> figureWatches_{};
     keel::ipc::IpcChannel* activeEvalChannel_ = nullptr;
+    keel::ipc::IpcChannel* activeUiChannel_ = nullptr;
+    keel::u64 nextFileDlgToken_ = 1u;
+    keel::u64 activeFileDlgToken_ = 0u;
+    bool hasFileDlgResp_ = false;
+    HostFileDialogResponse activeFileDlgResp_{};
     bool inLiveQueueDrain_ = false;
     VarStatsScope workspaceStatsScope_ = VarStatsScope::Full;
     keel::Atomic<bool> evalRunning_{false};
     keel::u32 availCores_ = 1u;
     bool singleClientTelemetrySubscribed_ = false;
     bool pendingTelemetryIdleSettle_ = false;
+    bool pendingUiIdleSidePush_ = false;
+    keel::u64 lastUiHtmlEventNs_ = 0u;
     MultiClientHub* activeHub_ = nullptr;
     mutable keel::Mutex resolverSnapMutex_{};
     SymbolResolverSnapshot resolverSnap_{};
@@ -241,31 +248,18 @@ struct IdeSession::Impl {
     void refreshResolverSnapshot();
     [[nodiscard]] SymbolResolverSnapshot copyResolverSnapshot() const;
     [[nodiscard]] keel::Array<keel::String> snapshotEngineSearchPath() const;
-    void pushSearchPath(
-        keel::u32 req_id,
-        bool ok,
-        keel::StringRef err_msg,
-        keel::ipc::IpcChannel& channel,
-        bool broadcast_others = false
-    );
+    void pushSearchPath(keel::u32 req_id, bool ok, keel::StringRef err_msg,
+                        keel::ipc::IpcChannel& channel, bool broadcast_others = false);
     void pushSearchPathIfChanged(keel::ArrayRef<keel::String> prev_paths, keel::ipc::IpcChannel& channel);
-    void pushCwd(
-        keel::u32 req_id,
-        bool ok,
-        keel::StringRef err_msg,
-        keel::ipc::IpcChannel& channel,
-        bool broadcast_others = false
-    );
+    void pushCwd(keel::u32 req_id, bool ok, keel::StringRef err_msg,
+                 keel::ipc::IpcChannel& channel, bool broadcast_others = false);
     void pushCwdIfChanged(keel::StringRef prev_cwd, keel::ipc::IpcChannel& channel);
 
     bool processFrame(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel);
     keel::i32 runBlocking(keel::ipc::IpcChannel& channel);
 
-    void applyWireBreakpoints(
-        keel::ArrayRef<WireBreakpoint> file_bps,
-        keel::ArrayRef<keel::u16> legacy_bps,
-        bool force_replace_file_bps = false
-    );
+    void applyWireBreakpoints(keel::ArrayRef<WireBreakpoint> file_bps,
+                              keel::ArrayRef<keel::u16> legacy_bps, bool force_replace_file_bps = false);
     void handleSyncBreakpoints(const keel::ipc::Frame& req);
     void handleEval(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel, bool preCancelled);
     void handleDebugStart(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel, bool preCancelled = false);
@@ -275,26 +269,13 @@ struct IdeSession::Impl {
     void onVfsSyncedPackages(keel::ipc::IpcChannel& channel);
     void handleGetPackagesCatalog(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel);
     void handlePackageOp(const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel);
-    void finishDebugTransition(
-        keel::u32 req_id,
-        ExecStatus status,
-        bool emit_resp,
-        keel::ipc::IpcChannel& channel,
-        bool was_cancelled = false
-    );
+    void finishDebugTransition(keel::u32 req_id, ExecStatus status, bool emit_resp,
+                               keel::ipc::IpcChannel& channel, bool was_cancelled = false);
     void stopDebugIfActive();
     void broadcastFrame(const keel::ipc::Frame& frame, keel::ipc::IpcChannel* exclude = nullptr);
-    void pushWorkspaceSnap(
-        keel::u32 req_id,
-        keel::ipc::IpcChannel& channel,
-        bool broadcast_others = false,
-        keel::Optional<VarStatsScope> scope_override = keel::kNullOpt
-    );
-    void pushFigureList(
-        keel::u32 req_id,
-        keel::ipc::IpcChannel& channel,
-        bool broadcast_others = false
-    );
+    void pushWorkspaceSnap(keel::u32 req_id, keel::ipc::IpcChannel& channel, bool broadcast_others = false,
+                           keel::Optional<VarStatsScope> scope_override = keel::kNullOpt);
+    void pushFigureList(keel::u32 req_id, keel::ipc::IpcChannel& channel, bool broadcast_others = false);
     void pushFigureListIfChanged(keel::ipc::IpcChannel& channel);
     [[nodiscard]] keel::u64 resolveClientId(const keel::ipc::IpcChannel& channel) const noexcept;
     void recordFigureWatch(keel::u64 client_id, const FigureViewRequest& req, keel::u64 scene_gen);
