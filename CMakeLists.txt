@@ -16,7 +16,7 @@ endif()
 
 include(FetchContent)
 
-foreach(_iw_dep engine m_lang nk_lang io hdf5 graphics pkg)
+foreach(_iw_dep engine m_lang nk_lang io hdf5 table graphics m_ui pkg)
     if(NOT TARGET numkit_${_iw_dep})
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../${_iw_dep}/CMakeLists.txt")
             set(NUMKIT_BUILD_CLI OFF CACHE BOOL "" FORCE)
@@ -190,6 +190,7 @@ add_library(numkit_ide_worker STATIC
     src/figure/figure_project_axes.cpp
     src/figure/figure_project_scene.cpp
     src/figure/figure_project_series.cpp
+    src/figure/figure_project_ui.cpp
     src/figure/figure_style_baseline.cpp
     src/figure/figure_style_patch.cpp
     src/figure/figure_style_registry.cpp
@@ -206,8 +207,8 @@ target_include_directories(numkit_ide_worker
 )
 
 target_link_libraries(numkit_ide_worker
-    PUBLIC numkit_engine numkit_graphics keel::ipc
-    PRIVATE numkit_m_lang numkit_nk_lang numkit_nk_ui_core numkit_io numkit_hdf5 numkit_pkg keel::imagefile keel::matfile keel::audiofile
+    PUBLIC numkit_engine numkit_graphics numkit_m_ui keel::ipc
+    PRIVATE numkit_m_lang numkit_nk_lang numkit_nk_ui_core numkit_io numkit_hdf5 numkit_table numkit_pkg keel::imagefile keel::matfile keel::audiofile
 )
 
 if(MSVC)

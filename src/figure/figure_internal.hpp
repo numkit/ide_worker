@@ -285,5 +285,7 @@ void projectStandardAxes(
     keel::Allocator* mr,
     WireAxesData& dst
 );
+[[nodiscard]] keel::u32 countUiContainerAxes(const gfx::GraphicsScene& scene, gfx::NodeId container_id) noexcept;
+void projectUiFigureSubtree(const Engine& engine, const gfx::GraphicsScene& scene, gfx::NodeId fig_id, const FigureViewRequest& req, keel::Allocator* mr, FigureViewResponse& resp);
 
 } // namespace numkit::ide::worker_detail

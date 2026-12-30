@@ -10,7 +10,9 @@
 #include <keel/memory.h>
 #include <keel/string.h>
 
+#include <numkit/graphics/graphics_handle.hpp>
 #include <numkit/graphics/graphics_scene.hpp>
+#include <numkit/m_ui.hpp>
 #include <numkit/value/cell_ops.hpp>
 #include <numkit/value/coercions.hpp>
 #include <numkit/value/string_ops.hpp>
@@ -153,13 +155,13 @@ void projectHeatmapAxes(
 
 keel::u64 currentSceneGeneration(const Engine& engine) noexcept {
     const gfx::GraphicsScene& scene = numkit::gfx::scene(engine);
-    return scene.generation() + worker_detail::uiPatchGeneration(scene);
+    return scene.generation() + worker_detail::uiPatchGeneration(scene) + m_ui::uiStateGeneration(engine);
 }
 
 FigureListResponse buildFigureListResponse(const Engine& engine) {
     const gfx::GraphicsScene& scene = numkit::gfx::scene(engine);
     worker_detail::pruneGrid2DCacheForScene(scene);
-    const keel::u64 ui_gen = worker_detail::uiPatchGeneration(scene);
+    const keel::u64 ui_gen = worker_detail::uiPatchGeneration(scene) + m_ui::uiStateGeneration(engine);
     FigureListResponse resp;
     resp.scene_generation = scene.generation() + ui_gen;
     resp.current_figure_id = scene.currentFigureId();
@@ -238,7 +240,7 @@ FigureViewResponse buildFigureViewResponse(
     resp.fig_node_id = fig_id;
     resp.fig_number = (fig_num > 0) ? fig_num : 1;
     resp.current_axes_id = scene.currentAxesId(fig_id);
-    resp.scene_generation = scene.generation() + worker_detail::uiPatchGeneration(scene);
+    resp.scene_generation = scene.generation() + worker_detail::uiPatchGeneration(scene) + m_ui::uiStateGeneration(engine);
 
     if (scene.hasProperty(fig_id, "Position")) {
         const Value fpos = scene.getProperty(fig_id, "Position", mr);
@@ -267,6 +269,14 @@ FigureViewResponse buildFigureViewResponse(
     resp.canvas_theme = fig_meta.canvas_theme;
     resp.series_palette = fig_meta.series_palette;
     resp.has_custom_series_palette = fig_meta.has_custom_series_palette;
+    if (resp.canvas_theme == 0u && scene.peekExplicitProperty(fig_id, "Color") == nullptr && scene.hasProperty(fig_id, "Theme")) {
+        const gfx::NodeId tid = graphicsHandleIdOf(scene.getProperty(fig_id, "Theme", mr));
+        if (tid > 0 && scene.hasNode(tid) &&
+            worker_detail::eqNoCase(worker_detail::propStr(scene, tid, "BaseColorStyle", mr).as_ref(), "dark")) {
+            resp.canvas_theme = 2u;
+            resp.bg_color = WireRgb(32u, 32u, 32u);
+        }
+    }
 
     if (const gfx::NodeId ftitle = scene.decorationId(fig_id, gfx::DecorationSlot::Title); ftitle != gfx::kInvalidNodeId) {
         resp.super_title = worker_detail::propDisplayText(scene, ftitle, "String", mr);
@@ -368,6 +378,8 @@ FigureViewResponse buildFigureViewResponse(
             resp.annotations.push_back(keel::move(an));
         }
     }
+
+    worker_detail::projectUiFigureSubtree(engine, scene, fig_id, req, mr, resp);
 
     for (keel::usize i = 0u; i < resp.axes.size(); ++i) {
         if (resp.axes[i].polar || resp.axes[i].link_group_id < 0) continue;

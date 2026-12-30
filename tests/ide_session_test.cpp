@@ -4414,3 +4414,92 @@ TEST(IdeSessionTest, SingleThreadProcessFrameOutOfBandInterruptAndFigureAck)
     (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
     thr.value().join();
 }
+
+TEST(IdeSessionTest, UiFigureProjectionAndLiveWidgetEvents)
+{
+    keel::ipc::ChannelOptions opts{};
+    opts.magic = kIdeMagic;
+    auto pair = keel::ipc::IpcChannel::create_pair(opts);
+    ASSERT_TRUE(pair.is_ok());
+    auto [client, server] = keel::move(pair.value());
+
+    IdeSession session(&numkit::test_support::installIdeTestModules);
+
+    auto thr = keel::Thread::spawn([&]() {
+        (void)session.runBlocking(server);
+    }, "ide-uifig-worker");
+    ASSERT_TRUE(thr.is_ok());
+
+    keel::u32 req_id = 1u;
+
+    EvalRequest ereq;
+    ereq.code = keel::String::from(
+        "fig = uifigure(Name='TestApp', Position=[50 50 700 480]);\n"
+        "gl = uigridlayout(fig, [2 2]);\n"
+        "lbl = uilabel(gl, Text='Count: 0');\n"
+        "clicks = 0;\n"
+        "btn = uibutton(gl, Text='Step', ButtonPushedFcn=@(s,e) evalin('base', "
+        "    'clicks = clicks + 1; lbl.Text = sprintf(''Count: %d'', clicks); plot(ax, 1:5, (1:5)*clicks);'));\n"
+        "ax = uiaxes(gl);\n"
+        "ax.Layout.Row = 2; ax.Layout.Column = [1 2];\n"
+        "plot(ax, 1:5, 1:5);\n"
+    );
+    ereq.emit_workspace_snap = true;
+    const keel::u32 eval_id = req_id++;
+    ASSERT_TRUE(client.send(encode_eval_req(eval_id, ereq).value()).is_ok());
+    auto emsg = waitForResponse(client, eval_id, IdeMsgType::EvalResp, 5000ULL);
+    ASSERT_TRUE(decode_eval_resp(emsg.reply.bytes()).value().ok);
+
+    const keel::u32 list_id = req_id++;
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::GetFigureListReq), list_id).is_ok());
+    auto lmsg = waitForResponse(client, list_id, IdeMsgType::FigureListResp, 5000ULL);
+    auto flist = decode_figure_list_resp(lmsg.reply.bytes());
+    ASSERT_TRUE(flist.is_ok());
+    ASSERT_EQ(flist.value().figures.size(), 1u);
+    EXPECT_EQ(flist.value().figures[0].axes_count, 1u);
+    const keel::i32 fig_node_id = flist.value().figures[0].node_id;
+
+    FigureViewRequest vreq;
+    vreq.fig_node_id = fig_node_id;
+    vreq.viewport_w_px = 700u;
+    vreq.viewport_h_px = 480u;
+    const keel::u32 view_id = req_id++;
+    ASSERT_TRUE(client.send(encode_figure_view_req(view_id, vreq).value()).is_ok());
+    auto vmsg = waitForResponse(client, view_id, IdeMsgType::FigureViewResp, 5000ULL);
+    auto fview = decode_figure_view_resp(vmsg.reply.bytes());
+    ASSERT_TRUE(fview.is_ok());
+    EXPECT_TRUE(fview.value().is_ui_figure);
+    ASSERT_EQ(fview.value().axes.size(), 1u);
+    ASSERT_GE(fview.value().ui_nodes.size(), 4u);
+
+    keel::i32 btn_node_id = -1;
+    for (keel::usize i = 0u; i < fview.value().ui_nodes.size(); ++i) {
+        if (fview.value().ui_nodes[i].kind == 6u && fview.value().ui_nodes[i].text == "Step") {
+            btn_node_id = fview.value().ui_nodes[i].node_id;
+        }
+    }
+    ASSERT_GT(btn_node_id, 0);
+
+    WireUiWidgetEvent wev;
+    wev.kind = 0u;
+    wev.fig_node_id = fig_node_id;
+    wev.node_id = btn_node_id;
+    ASSERT_TRUE(client.send(encode_ui_widget_event_req(req_id++, wev).value()).is_ok());
+
+    const keel::u32 view2_id = req_id++;
+    ASSERT_TRUE(client.send(encode_figure_view_req(view2_id, vreq).value()).is_ok());
+    auto vmsg2 = waitForResponse(client, view2_id, IdeMsgType::FigureViewResp, 5000ULL);
+    auto fview2 = decode_figure_view_resp(vmsg2.reply.bytes());
+    ASSERT_TRUE(fview2.is_ok());
+    bool saw_updated_label = false;
+    for (keel::usize i = 0u; i < fview2.value().ui_nodes.size(); ++i) {
+        if (fview2.value().ui_nodes[i].text == "Count: 1") {
+            saw_updated_label = true;
+        }
+    }
+    EXPECT_TRUE(saw_updated_label);
+
+    ASSERT_TRUE(client.send(keel::to_underlying(IdeMsgType::ShutdownReq), req_id).is_ok());
+    (void)waitForResponse(client, req_id++, IdeMsgType::PongResp);
+    thr.value().join();
+}

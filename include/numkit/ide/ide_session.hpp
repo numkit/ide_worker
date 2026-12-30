@@ -38,4 +38,13 @@ private:
     keel::UniquePtr<Impl> impl_;
 };
 
+/// @brief Project a `Figure` or `uifigure` subtree into a wire `FigureViewResponse` snapshot.
+/// @param engine  Engine owning the `GraphicsScene` and active modal UI state.
+/// @param req     Viewport dimensions and optional axes limit overrides.
+/// @return        Populated wire figure scene response.
+[[nodiscard]] FigureViewResponse buildFigureViewResponse(
+    Engine& engine,
+    const FigureViewRequest& req
+);
+
 } // namespace numkit::ide

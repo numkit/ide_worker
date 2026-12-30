@@ -994,28 +994,7 @@ void extractGrid2DDownsampled(
 }
 
 [[nodiscard]] keel::u32 countFigureAxes(const gfx::GraphicsScene& scene, gfx::NodeId fig_id) noexcept {
-    keel::u32 count = 0u;
-    const keel::ArrayRef<gfx::NodeId> fig_children = scene.childIds(fig_id);
-    for (keel::usize i = 0u; i < fig_children.size(); ++i) {
-        const gfx::NodeId cid = fig_children[i];
-        const gfx::ClassId ccls = scene.classOf(cid);
-        if (ccls == gfx::ClassId::Axes ||
-            ccls == gfx::ClassId::PolarAxes ||
-            ccls == gfx::ClassId::HeatmapChart) {
-            ++count;
-        } else if (ccls == gfx::ClassId::TiledChartLayout) {
-            const keel::ArrayRef<gfx::NodeId> t_children = scene.childIds(cid);
-            for (keel::usize j = 0u; j < t_children.size(); ++j) {
-                const gfx::ClassId tcls = scene.classOf(t_children[j]);
-                if (tcls == gfx::ClassId::Axes ||
-                    tcls == gfx::ClassId::PolarAxes ||
-                    tcls == gfx::ClassId::HeatmapChart) {
-                    ++count;
-                }
-            }
-        }
-    }
-    return count;
+    return countUiContainerAxes(scene, fig_id);
 }
 
 } // namespace worker_detail

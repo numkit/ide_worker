@@ -17,6 +17,7 @@
 #include <numkit/hdf5.hpp>
 #include <numkit/io.hpp>
 #include <numkit/m_lang/lang.hpp>
+#include <numkit/m_ui.hpp>
 #include <numkit/nk_lang/lang.hpp>
 #include <numkit/nk_ui/ui_host.hpp>
 #include <numkit/pkg.hpp>
@@ -33,6 +34,7 @@ IdeSession::Impl::Impl(EngineInitFn initFn)
     io::install(engine_);
     hdf5::install(engine_);
     GraphicsLibrary::install(engine_);
+    m_ui::install(engine_);
     if (initFn != nullptr) {
         initFn(engine_);
     }
@@ -55,6 +57,28 @@ IdeSession::Impl::Impl(EngineInitFn initFn)
             return activeEvalChannel_->poll_interrupt();
         }
         return false;
+    });
+    m_ui::setUiWaitPump(engine_, [this](Engine&, gfx::NodeId, keel::u64, keel::u64 timeout_ms) -> bool {
+        flushLiveFiguresOnDrawnow(sys::DrawnowMode::Full, true);
+        if (activeHub_ != nullptr && activeHub_->primary != nullptr) {
+            const keel::u64 wait_ms = (timeout_ms > 0u) ? keel::min<keel::u64>(timeout_ms, 12u) : 12u;
+            {
+                keel::UniqueLock<keel::Mutex> lock(activeHub_->queue_mutex);
+                if (activeHub_->queue.empty() && !activeHub_->stopping) {
+                    keel::discard(activeHub_->queue_cv.wait_for_ms(lock, wait_ms));
+                }
+            }
+            drainLiveQueueDuringEval(*activeHub_->primary);
+        } else if (activeEvalChannel_ != nullptr && activeEvalChannel_->is_open()) {
+            auto fr = activeEvalChannel_->recv();
+            if (fr.is_ok()) {
+                keel::discard(processFrame(fr.value(), *activeEvalChannel_));
+            }
+        } else {
+            return false;
+        }
+        flushLiveFiguresOnDrawnow(sys::DrawnowMode::Full, false);
+        return !engine_.isCancelRequested();
     });
 }
 
@@ -267,6 +291,73 @@ bool IdeSession::Impl::processFrame(const keel::ipc::Frame& req, keel::ipc::IpcC
         auto dec = decode_nk_ui_event_req(req.bytes());
         if (dec.is_ok() && nkUiHost_) {
             nkUiHost_->enqueueEvent(keel::move(dec.value()));
+        }
+        return true;
+    }
+    case IdeMsgType::UiWidgetEventReq: {
+        auto dec = decode_ui_widget_event_req(req.bytes());
+        if (dec.is_err()) {
+            return true;
+        }
+        const WireUiWidgetEvent& wev = dec.value();
+        m_ui::UiInteractionEvent ev;
+        ev.kind = keel::from_underlying<m_ui::UiInteractionKind>(wev.kind);
+        ev.figId = wev.fig_node_id;
+        ev.nodeId = wev.node_id;
+        ev.dialogId = wev.dialog_id;
+        ev.boolVal = wev.bool_val;
+        ev.index1 = wev.index1;
+        ev.row1 = wev.row1;
+        ev.col1 = wev.col1;
+        ev.scalarVal = wev.scalar_val;
+        ev.scalarVal2 = wev.scalar_val2;
+        ev.textVal = wev.text_val.clone();
+        ev.multiIndices.reserve(wev.multi_indices1.size());
+        for (keel::usize i = 0u; i < wev.multi_indices1.size(); ++i) {
+            ev.multiIndices.push_back(wev.multi_indices1[i]);
+        }
+
+        const bool is_idle = !evalRunning_.load(keel::MemoryOrder::Acquire);
+        const auto prev_paths = snapshotEngineSearchPath();
+        const keel::String prev_cwd = engine_.cwd().clone();
+        try {
+            if (is_idle) {
+                worker_detail::ScopedEngineIoHooks io_hooks(
+                    engine_,
+                    [&channel](keel::StringRef chunk) {
+                        StdoutChunkEvent out_evt;
+                        out_evt.eval_request_id = 0u;
+                        out_evt.text = keel::String::from(chunk);
+                        auto sf = encode_stdout_chunk(out_evt);
+                        if (sf.is_ok()) {
+                            keel::discard(channel.send(sf.value()));
+                        }
+                    },
+                    [&channel]() {
+                        worker_detail::sendClearScreenEvent(0u, channel);
+                    }
+                );
+                m_ui::dispatchUiInteraction(engine_, ev);
+            } else {
+                m_ui::dispatchUiInteraction(engine_, ev);
+            }
+        } catch (const keel::Exception& e) {
+            StdoutChunkEvent err_evt;
+            err_evt.eval_request_id = 0u;
+            err_evt.text = keel::format("Callback Error: {}\n", e.what());
+            auto sf = encode_stdout_chunk(err_evt);
+            if (sf.is_ok()) {
+                keel::discard(channel.send(sf.value()));
+            }
+        } catch (...) {
+        }
+
+        pushWatchedFigureViews(channel, false);
+        if (is_idle) {
+            pushWorkspaceSnap(0u, channel, true);
+            pushVfsDeltaIfEnabled(channel);
+            pushCwdIfChanged(prev_cwd.as_ref(), channel);
+            pushSearchPathIfChanged(prev_paths.as_ref(), channel);
         }
         return true;
     }
