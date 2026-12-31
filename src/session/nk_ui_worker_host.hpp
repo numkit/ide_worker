@@ -7,11 +7,18 @@
 #include <keel/ipc.h>
 #include <keel/string.h>
 #include <keel/sync.h>
+#ifndef NUMKIT_IDE_WORKER_WITH_NK_LANG
+#define NUMKIT_IDE_WORKER_WITH_NK_LANG 1
+#endif
+
+#if NUMKIT_IDE_WORKER_WITH_NK_LANG
 #include <numkit/nk_ui/ui_host.hpp>
+#endif
 #include <numkit/ide/ide_protocol.hpp>
 
 namespace numkit::ide {
 
+#if NUMKIT_IDE_WORKER_WITH_NK_LANG
 /// Worker-side `numkit::nk_ui::UiHost` recording `.nk` UI passes into `WireNkUiTree`
 /// snapshots pushed over `NKIP` and sleeping at 0% CPU between `NkUiEventReq` events.
 class NkUiWorkerHost final : public numkit::nk_ui::UiHost {
@@ -95,6 +102,21 @@ private:
     bool frameMutated_ = false;
     keel::u64 rev_ = 0u;
 };
+#else
+class NkUiWorkerHost final {
+public:
+    NkUiWorkerHost() = default;
+    ~NkUiWorkerHost() noexcept = default;
+    NkUiWorkerHost(const NkUiWorkerHost&) = delete;
+    NkUiWorkerHost& operator=(const NkUiWorkerHost&) = delete;
+
+    void setActiveChannel(keel::ipc::IpcChannel*, bool) noexcept {}
+    void enqueueEvent(WireNkUiEvent) noexcept {}
+    void requestCancel() noexcept {}
+    void resetCancel() noexcept {}
+    [[nodiscard]] bool isRunning() const noexcept { return false; }
+};
+#endif
 
 namespace worker_detail {
 

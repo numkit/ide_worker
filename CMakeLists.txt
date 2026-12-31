@@ -14,9 +14,16 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     endforeach()
 endif()
 
+option(NUMKIT_IDE_WORKER_WITH_NK_LANG "Include nk_lang and nk_ui support in numkit_ide_worker" ON)
+
 include(FetchContent)
 
-foreach(_iw_dep engine m_lang nk_lang io hdf5 table graphics m_ui pkg)
+set(_IW_NUMKIT_DEPS engine m_lang io hdf5 table graphics m_ui pkg)
+if(NUMKIT_IDE_WORKER_WITH_NK_LANG)
+    list(APPEND _IW_NUMKIT_DEPS nk_lang)
+endif()
+
+foreach(_iw_dep IN LISTS _IW_NUMKIT_DEPS)
     if(NOT TARGET numkit_${_iw_dep})
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../${_iw_dep}/CMakeLists.txt")
             set(NUMKIT_BUILD_CLI OFF CACHE BOOL "" FORCE)
@@ -33,7 +40,7 @@ foreach(_iw_dep engine m_lang nk_lang io hdf5 table graphics m_ui pkg)
     endif()
 endforeach()
 
-if(NOT TARGET numkit_nk_ui_core)
+if(NUMKIT_IDE_WORKER_WITH_NK_LANG AND NOT TARGET numkit_nk_ui_core)
     set(_iw_saved_ui_gk ${NUMKIT_NK_UI_WITH_GUIKIT})
     set(_iw_saved_ui_aot ${NUMKIT_NK_UI_WITH_AOT})
     set(NUMKIT_NK_UI_WITH_GUIKIT OFF CACHE BOOL "" FORCE)
@@ -160,9 +167,8 @@ if(NOT TARGET keel::audiofile)
     FetchContent_MakeAvailable(keel_audiofile)
 endif()
 
-add_library(numkit_ide_worker STATIC
+set(_NUMKIT_IDE_WORKER_SOURCES
     src/session/ide_session.cpp
-    src/session/nk_ui_worker_host.cpp
     src/session/session_debug.cpp
     src/session/session_eval_debug.cpp
     src/session/session_hub_runner.cpp
@@ -196,7 +202,18 @@ add_library(numkit_ide_worker STATIC
     src/figure/figure_style_patch.cpp
     src/figure/figure_style_registry.cpp
 )
+if(NUMKIT_IDE_WORKER_WITH_NK_LANG)
+    list(APPEND _NUMKIT_IDE_WORKER_SOURCES src/session/nk_ui_worker_host.cpp)
+endif()
+
+add_library(numkit_ide_worker STATIC ${_NUMKIT_IDE_WORKER_SOURCES})
 add_library(numkit::ide_worker ALIAS numkit_ide_worker)
+
+if(NUMKIT_IDE_WORKER_WITH_NK_LANG)
+    target_compile_definitions(numkit_ide_worker PRIVATE NUMKIT_IDE_WORKER_WITH_NK_LANG=1)
+else()
+    target_compile_definitions(numkit_ide_worker PRIVATE NUMKIT_IDE_WORKER_WITH_NK_LANG=0)
+endif()
 
 target_include_directories(numkit_ide_worker
     PUBLIC
@@ -207,9 +224,14 @@ target_include_directories(numkit_ide_worker
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
+set(_IW_PRIVATE_LIBS numkit_m_lang numkit_io numkit_hdf5 numkit_table numkit_pkg keel::imagefile keel::matfile keel::audiofile)
+if(NUMKIT_IDE_WORKER_WITH_NK_LANG)
+    list(APPEND _IW_PRIVATE_LIBS numkit_nk_lang numkit_nk_ui_core)
+endif()
+
 target_link_libraries(numkit_ide_worker
     PUBLIC numkit_engine numkit_graphics numkit_m_ui keel::ipc
-    PRIVATE numkit_m_lang numkit_nk_lang numkit_nk_ui_core numkit_io numkit_hdf5 numkit_table numkit_pkg keel::imagefile keel::matfile keel::audiofile
+    PRIVATE ${_IW_PRIVATE_LIBS}
 )
 
 if(MSVC)

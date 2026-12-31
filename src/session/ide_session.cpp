@@ -18,8 +18,10 @@
 #include <numkit/io.hpp>
 #include <numkit/m_lang/lang.hpp>
 #include <numkit/m_ui.hpp>
+#if NUMKIT_IDE_WORKER_WITH_NK_LANG
 #include <numkit/nk_lang/lang.hpp>
 #include <numkit/nk_ui/ui_host.hpp>
+#endif
 #include <numkit/pkg.hpp>
 
 namespace numkit::ide {
@@ -30,7 +32,9 @@ IdeSession::Impl::Impl(EngineInitFn initFn)
     , availCores_(keel::max<keel::u32>(1u, keel::sys_available_cpu_count()))
 {
     m_lang::installLanguageRuntime(engine_);
+#if NUMKIT_IDE_WORKER_WITH_NK_LANG
     nk_lang::install(engine_);
+#endif
     io::install(engine_);
     hdf5::install(engine_);
     GraphicsLibrary::install(engine_);
@@ -39,8 +43,10 @@ IdeSession::Impl::Impl(EngineInitFn initFn)
         initFn(engine_);
     }
     lastSyncedPkgGen_ = pkg::PackageManager::mutationGeneration();
+#if NUMKIT_IDE_WORKER_WITH_NK_LANG
     nkUiHost_ = keel::make_unique<NkUiWorkerHost>();
     numkit::nk_ui::install(engine_, nkUiHost_.get());
+#endif
     lastSceneGen_ = currentSceneGeneration(engine_);
     refreshResolverSnapshot();
     engine_.setDrawnowHook([this](sys::DrawnowMode mode, bool allow_cb) {
@@ -172,7 +178,9 @@ IdeSession::Impl::~Impl() {
     if (nkUiHost_) {
         nkUiHost_->requestCancel();
     }
+#if NUMKIT_IDE_WORKER_WITH_NK_LANG
     numkit::nk_ui::setUiHost(engine_, nullptr);
+#endif
     stopDebugIfActive();
 }
 

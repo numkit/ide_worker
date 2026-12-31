@@ -11,9 +11,14 @@
 #include <keel/array.h>
 #include <numkit/m_lang/lexer.hpp>
 #include <numkit/m_lang/parser.hpp>
+#ifndef NUMKIT_IDE_WORKER_WITH_NK_LANG
+#define NUMKIT_IDE_WORKER_WITH_NK_LANG 1
+#endif
+#if NUMKIT_IDE_WORKER_WITH_NK_LANG
 #include <numkit/nk_lang/native_module.hpp>
 #include <numkit/nk_lang/resolver.hpp>
 #include <numkit/nk_lang/runtime.hpp>
+#endif
 #include <numkit/value/error.hpp>
 #include <numkit/value/sparse_ops.hpp>
 #include <numkit/value/table_payload.hpp>
@@ -552,6 +557,9 @@ void handleComplete(
 }
 
 void handleCheckSyntax(Engine& engine, const keel::ipc::Frame& req, keel::ipc::IpcChannel& channel) {
+#if !NUMKIT_IDE_WORKER_WITH_NK_LANG
+    keel::discard(engine);
+#endif
     auto dec = decode_check_syntax_req(req.bytes());
     if (dec.is_err()) {
         sendError(req.request_id, keel::as<keel::i32>(dec.error().code), "Malformed CheckSyntaxReq", channel);
@@ -561,6 +569,7 @@ void handleCheckSyntax(Engine& engine, const keel::ipc::Frame& req, keel::ipc::I
     const CheckSyntaxRequest& creq = dec.value();
     CheckSyntaxResponse resp;
     try {
+#if NUMKIT_IDE_WORKER_WITH_NK_LANG
         if (nk_lang::isFilePath(creq.script_file.as_ref())) {
             nk_lang::ResolveOptions ro;
             ro.isEntryScript = true;
@@ -589,7 +598,9 @@ void handleCheckSyntax(Engine& engine, const keel::ipc::Frame& req, keel::ipc::I
                 d.message = nd.message.clone();
                 resp.diagnostics.push_back(keel::move(d));
             }
-        } else {
+        } else
+#endif
+        {
             m_lang::Lexer lx(creq.code.as_ref());
             auto tokens = lx.tokenize();
             m_lang::Parser ps(keel::move(tokens));
