@@ -181,7 +181,7 @@ void projectSurfaceWire3D(
     const Value yv = scene.getProperty(cid, "YData", mr);
     const Value zv = scene.getProperty(cid, "ZData", mr);
     const Value cv = scene.hasProperty(cid, "CData") ? scene.getProperty(cid, "CData", mr) : Value();
-    const bool has_rgb_c = cv.isNumeric() && cv.dims().ndim() >= 3u && cv.dims().dim(2) == 3u &&
+    const bool has_rgb_c = cv.isNumeric() && cv.dims().ndim() >= 3 && cv.dims().dim(2) == 3u &&
                            cv.dims().rows() == zv.dims().rows() && cv.dims().cols() == zv.dims().cols();
 
     if (is_ident && !has_rgb_c) {
