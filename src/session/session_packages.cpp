@@ -13,12 +13,13 @@ void IdeSession::Impl::onVfsSyncedPackages(keel::ipc::IpcChannel& channel) {
     if (initialAutoloadRestored_) {
         return;
     }
-    if (!keel::fs_is_file("/packages/autoload.json")) {
+    pkg::PackageManager pm;
+    const keel::String autoload_path = keel::path_join(pm.modulesDir(), "autoload.json");
+    if (!keel::fs_is_file(autoload_path.as_ref())) {
         return;
     }
     initialAutoloadRestored_ = true;
     const auto prev_paths = snapshotEngineSearchPath();
-    pkg::PackageManager pm;
     pm.restoreAutoloadPackages(engine_);
     lastSyncedPkgGen_ = pkg::PackageManager::mutationGeneration();
     refreshResolverSnapshot();
@@ -42,6 +43,7 @@ void IdeSession::Impl::handleGetPackagesCatalog(
     }
 
     pkg::PackageManager pm;
+    resp.modules_dir = keel::path_normalize(pm.modulesDir());
     const auto pkgs = pm.queryCatalog(&engine_, dec.value().include_resources);
     const auto exs = pm.queryExamples(&engine_);
 
@@ -104,8 +106,21 @@ void IdeSession::Impl::handlePackageOp(
     resp.op = oreq.op;
     resp.target = oreq.target.clone();
 
+    const keel::String prev_cwd = engine_.cwd().clone();
     const auto prev_paths = snapshotEngineSearchPath();
     pkg::PackageManager pm;
+
+    auto isSameOrSubpathPkg = [](keel::StringRef candidate, keel::StringRef boundary) -> bool {
+        if (candidate.empty() || boundary.empty()) return false;
+        keel::String nc = keel::path_normalize(candidate);
+        keel::String nb = keel::path_normalize(boundary);
+        while (nc.size() > 1u && nc.back() == '/') nc.pop_back();
+        while (nb.size() > 1u && nb.back() == '/') nb.pop_back();
+        if (keel::ascii_equals_ignore_case(nc.as_ref(), nb.as_ref())) return true;
+        if (nc.size() <= nb.size()) return false;
+        if (!keel::ascii_equals_ignore_case(nc.as_ref().substr(0u, nb.size()), nb.as_ref())) return false;
+        return nb.back() == '/' || nc[nb.size()] == '/';
+    };
 
     switch (oreq.op) {
     case WirePackageOp::Install: {
@@ -151,6 +166,29 @@ void IdeSession::Impl::handlePackageOp(
         break;
     }
     case WirePackageOp::Remove: {
+        const keel::String mods_dir = keel::path_normalize(pm.modulesDir());
+        const keel::String pkg_dir = keel::path_normalize(keel::path_join(mods_dir.as_ref(), oreq.target.as_ref()));
+        if (!engine_.cwd().empty() && !pkg_dir.empty() &&
+            isSameOrSubpathPkg(engine_.cwd().as_ref(), pkg_dir.as_ref())) {
+            keel::String fallback{};
+            if (auto hd = keel::fs_home_dir(); hd.is_ok() && !hd.value().empty()) {
+                const keel::String proj = keel::path_normalize(keel::path_join(hd.value().as_ref(), "projects").as_ref());
+                if (keel::fs_is_dir(proj.as_ref()) && !isSameOrSubpathPkg(proj.as_ref(), pkg_dir.as_ref())) {
+                    fallback = proj.clone();
+                } else if (keel::fs_is_dir(hd.value().as_ref()) &&
+                           !isSameOrSubpathPkg(hd.value().as_ref(), pkg_dir.as_ref())) {
+                    fallback = keel::path_normalize(hd.value().as_ref());
+                }
+            }
+            if (fallback.empty() && keel::fs_is_dir(mods_dir.as_ref()) &&
+                !isSameOrSubpathPkg(mods_dir.as_ref(), pkg_dir.as_ref())) {
+                fallback = mods_dir.clone();
+            }
+            if (!fallback.empty()) {
+                engine_.setCwd(fallback.as_ref());
+                keel::discard(keel::fs_set_current_dir(fallback.as_ref()));
+            }
+        }
         const keel::i32 rc = pm.remove(oreq.target.as_ref(), &engine_);
         resp.ok = (rc == 0);
         if (resp.ok) {
@@ -184,12 +222,13 @@ void IdeSession::Impl::handlePackageOp(
     }
     }
 
-    // Clean up temporary staging archives inside `/packages/.staging` if used.
-    if (oreq.target.starts_with("/packages/.staging/") && keel::fs_is_file(oreq.target.as_ref())) {
+    // Clean up temporary staging archives inside `~/.numkit/.staging` if used.
+    if (oreq.target.as_ref().contains("/.numkit/.staging/") && keel::fs_is_file(oreq.target.as_ref())) {
         keel::discard(keel::fs_remove_all(oreq.target.as_ref()));
     }
 
     refreshResolverSnapshot();
+    pushCwdIfChanged(prev_cwd.as_ref(), channel);
     pushSearchPathIfChanged(prev_paths.as_ref(), channel);
     pushVfsDeltaIfEnabled(channel);
 
